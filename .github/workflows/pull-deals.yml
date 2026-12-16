@@ -1,0 +1,31 @@
+name: Pull store flyer deals
+on:
+  schedule:
+    - cron: "15 11 * * *"     # every day, about 6:15 AM in Fall River; only saves when the deals change
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency: pull-deals
+jobs:
+  pull:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install a browser for Market Basket's flyer page
+        run: |
+          npm install --no-save --no-package-lock playwright@1
+          npx playwright install --with-deps chromium
+      - name: Pull the deals
+        run: node tools/pull-deals.mjs
+      - name: Save deals.json if it changed
+        run: |
+          git config user.name "breezy-deals-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deals.json
+          if git diff --cached --quiet; then echo "No change"; exit 0; fi
+          git commit -m "Weekly flyer deals: $(date -u +%Y-%m-%d)"
+          git push
