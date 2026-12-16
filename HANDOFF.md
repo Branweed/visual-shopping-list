@@ -9,10 +9,15 @@ Read this file first in every new chat. Start one by saying **"continue Pickup B
 - **Rules:** the full rules are in `firestore.rules` (exact copy of what should be live). To change rules: edit `firestore.rules`, bump the `_rules` marker and `RULES_VERSION`, add a line to the security check, write a short `RULES-vN.md`. Brandon copies the whole file into Firebase → Rules, publishes, then runs Family tab → Run security check. Claude never publishes.
 
 ## Current state
-- **App v60** (`APP_VERSION "2026.10.20-60"`). **Rules v18** (`RULES_VERSION "v18"`, see RULES-v18.md). v59 and v60 needed no rules change.
+- **App v61** (`APP_VERSION "2026.12.15-61"`). **Rules v18** (`RULES_VERSION "v18"`, see RULES-v18.md). v59, v60 and v61 needed no rules change.
 - ⏳ **Waiting on Brandon:** publish `firestore.rules` (select-all paste, see RULES-v18.md). Live rules on Oct 20 had the v18 marker but were missing the trips/usual/aliases blocks, so trips, usual items and shared receipt matches won't save until then. Then test v57–v60 on his phone and report anything broken. (v57–v59 passed a Claude smoke test in the harness on Oct 20.)
 - **Next up:** fix whatever Brandon finds testing. Then pick from the ideas below.
 - **Ideas Brandon has seen, not built:** monthly budget on Spending (needs a rules change, do after v18 is live), stock-up alerts (better once there's more price history). (No Play Store: Brandon isn't pursuing it, don't suggest it.)
+- **v61 (Dec 15):** 🗞️ Flyer deals on the Meals tab (`dealsCard`, top of Meals, after Planned).
+  - 📸 Read a flyer (`readFlyer`, `flyerRules`, `reviewDeals`): photo/screenshot (AI_MODELS) or pasted text (RECIPE_MODELS) → deals `{item, price per unit, unit, note, kind, store, ends}`; review screen to fix store/end date and untick misreads; "Save + next page". A newer flyer from the same store replaces older-week deals. Expired deals drop off by `ends`. No auto-pulling of flyers: store sites block it and the free AI can't browse.
+  - 🍽️ Plan meals (`planFromDeals`, `makeDealPlan`, `cleanDealPlan`, `showDealPlan`, `planStops`): style (Cheapest / Meat lover's / High end / High protein / Mix), 1–7 days, dinners or every meal + snacks, budget, adults + kids' ages, stores (as few as possible / any / only one store). Shows stops with per-store totals, per-person portions per meal, protein, Recipe link (`recipeFromName`), 🛒 Add all to list (items go under their store with price and amount in the note), 🗓️ Dinners to calendar (`planMealOn`).
+  - All local only (`lsGet/lsSet`: `deals`, `dealPlan`, `household`, `dealBudget`, `dealStyle`, `dealDays`, `dealAllDay`, `dealWhere`), so no rules change. `aiJSON` opts now take `timeoutMs` (runReader default stays 25 s; plan uses 70 s).
+  - Tested in a jsdom harness with fake Firebase/AI modules (Playwright's browser download is blocked in the cloud box now). No screenshots were taken for v61, so check the look on the phone.
 - **v60:**
   - 🎤 Voice add (`voiceAdd`, `voiceLines`, `voiceWords`): mic button in the quick-add bar. Chrome speech, restarts after each pause (no continuous mode, it repeats words on Android). Splits on pauses/"and"/commas and on known names (catalog, pantry, list, usual, recipe ingredients); "two pounds of chicken" → qty 2. Goes to the normal `reviewScan` screen via `quickPaste(text, "voice")`. privacy.html mentions it.
   - 🥫 Use it up (`useItUp`, `useItUpCard`, `openUseItUp`): built-in + saved meals ranked by pantry coverage, +boost for use-soon food; needs ≥2 pantry matches and ≤5 to buy. Card on Meals (top) and Pantry.
@@ -30,6 +35,7 @@ Read this file first in every new chat. Start one by saying **"continue Pickup B
   - Receipt matches: `localMatch`, `aliasMap`, `learnAliases`, `pushAliases`, `aliasesFromCloud`.
   - Shop mode and trips: `openShopMode`, `pathGroups`, `openTripDone`, `checkedOff`; shortcuts `runGo`.
   - Voice add `voiceAdd`; Use it up `useItUp`; theme `setTheme`/`themeNow`.
+  - Flyer deals: `dealsCard`, `readFlyer`, `reviewDeals`, `openDeals`, `planFromDeals`, `makeDealPlan`, `showDealPlan`.
   - Other: label nutrition sync is `nutPush`/`nutFromCloud` (`households/{hid}/nutrition`, rules v17), Firebase listeners are in `subscribeAll`, and `runSecurityCheck` runs the rules check.
 - Recipes:
   - `QUICK_MEALS` in app.js plus `meals-more.js`.
