@@ -12,25 +12,30 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const clip = (s, n) => String(s == null ? "" : s).replace(/\s+/g, " ").trim().slice(0, n);
 const log = (...a) => console.log("[deals]", ...a);
 
+// Checked in this order, so "garlic bread" is bakery and "peanut butter" is pantry.
 const KINDS = [
-  ["seafood", /\b(salmon|shrimp|cod|haddock|tilapia|fish|scallop|lobster|crab|clam|mussel|tuna steak|pollock|swordfish|seafood)\b/i],
-  ["meat", /\b(chicken|beef|steak|roast|pork|ham|turkey|sausage|bacon|ribs?|chops?|ground|burger|lamb|veal|wings?|drumsticks?|thighs?|breast|tenderloin|loin|brisket|meatballs|hot dogs?|franks|kielbasa|chourico|linguica|pepperoni|salami|deli)\b/i],
+  ["household", /\b(paper towels?|toilet|tissues?|detergent|soap|dish|trash bags?|foil|diapers?|wipes|shampoo|toothpaste|oxi ?clean|stain|bleach|cleaner|batter(y|ies)|bird|feeder|seed cake|dog|cat|pet|litter|lightbulbs?|candles?)\b/i],
+  ["pantry", /\b(peanut butter|soups?|sauces?|cereal|broth|stock|mac(aroni)? (&|and) cheese|tuna|beans)\b/i],
+  ["seafood", /\b(salmon|shrimp|cod|haddock|tilapia|fish|scallops?|lobster|crab|clams?|mussels?|pollock|swordfish|seafood|sushi)\b/i],
+  ["meat", /\b(chicken|beef|steaks?|roast|pork|ham|turkey|sausages?|bacon|ribs?|chops?|ground|burgers?|lamb|veal|wings?|drumsticks?|thighs?|breasts?|tenderloins?|loin|brisket|meatballs|hot dogs?|franks|kielbasa|chourico|linguica|pepperoni|salami|bologna|nuggets|tenders)\b/i],
   ["eggs", /\beggs?\b/i],
-  ["dairy", /\b(milk|cheese|yogurt|butter|cream|sour cream|cottage)\b/i],
-  ["produce", /\b(apples?|bananas?|berries|blackberries|blueberries|strawberries|raspberries|grapes|oranges?|clementines?|mandarins?|lemons?|limes?|pears?|melon|pineapple|avocados?|potato(es)?|onions?|carrots?|celery|lettuce|salad|spinach|kale|broccoli|cauliflower|peppers?|tomato(es)?|cucumbers?|squash|zucchini|mushrooms?|corn|cabbage|garlic|produce)\b/i],
-  ["bakery", /\b(bread|rolls?|bagels?|muffins?|brioche|cake|pie|cookies|donuts?|croissants?|bakery)\b/i],
-  ["frozen", /\b(frozen|ice cream|pizza|waffles)\b/i],
-  ["drinks", /\b(soda|juice|water|coffee|tea|kombucha|drink|cola|seltzer|beer|wine|mixer)\b/i],
-  ["snacks", /\b(chips|crackers|snacks?|candy|chocolate|popcorn|pretzels|nuts|macarons)\b/i],
-  ["household", /\b(paper towels?|toilet|tissue|detergent|soap|dish|trash bags?|foil|diapers?|wipes|shampoo|toothpaste|dog|cat|pet)\b/i],
-  ["pantry", /\b(pasta|rice|beans|soup|sauce|flour|sugar|oil|cereal|oats|peanut butter|jelly|vegetables|canned|broth|stock|spices?|ketchup|mustard|mayo|salsa|tortillas?|hummus)\b/i]
+  ["bakery", /\b(bread|rolls?|bagels?|muffins?|brioche|cakes?|pies?|cookies|donuts?|croissants?|buns|pastr(y|ies)|bakery)\b/i],
+  ["frozen", /\b(frozen|ice cream|pizza|waffles|popsicles?)\b/i],
+  ["dairy", /\b(milk|cheeses?|yogurts?|butter|cream|sour cream|cottage|creamer)\b/i],
+  ["produce", /\b(apples?|bananas?|berries|blackberries|blueberries|strawberries|raspberries|grapes|oranges?|clementines?|mandarins?|lemons?|limes?|pears?|melon|pineapples?|avocados?|potato(es)?|onions?|carrots?|celery|lettuce|salad|spinach|kale|broccoli|cauliflower|peppers?|tomato(es)?|cucumbers?|squash|zucchini|mushrooms?|corn|cabbage|garlic|produce)\b/i],
+  ["drinks", /\b(soda|juices?|water|coffee|tea|kombucha|drinks?|cola|seltzers?|beer|wine|wines|mixers?|ale|lager|vodka)\b/i],
+  ["snacks", /\b(chips|crackers|snacks?|candy|chocolates?|popcorn|pretzels|nuts|macarons|bars)\b/i],
+  ["pantry", /\b(pasta|rice|flour|sugar|oil|oats|jelly|vegetables|canned|spices?|ketchup|mustard|mayo|salsa|tortillas?|hummus|noodles)\b/i]
 ];
-const DEPT_KIND = { meat: "meat", seafood: "seafood", produce: "produce", bakery: "bakery", "dairy & frozen foods": "dairy", grocery: "pantry", delicatessen: "meat", "cheese shoppe": "dairy", "beer & wine": "drinks", sushi: "seafood", "market's kitchen": "other", "market's café": "other" };
+// These Market Basket departments are always right; the others only help when the name says nothing.
+const DEPT_KIND = { meat: "meat", seafood: "seafood", sushi: "seafood", produce: "produce", "beer & wine": "drinks",
+  bakery: "bakery", "dairy & frozen foods": "dairy", grocery: "pantry", delicatessen: "meat", "cheese shoppe": "dairy" };
+const SURE_DEPTS = new Set(["meat", "seafood", "sushi", "produce", "beer & wine"]);
 function guessKind(text, dept) {
-  const d = DEPT_KIND[String(dept || "").toLowerCase()];
-  if (d && d !== "other" && d !== "pantry") return d;
+  const dk = String(dept || "").toLowerCase();
+  if (SURE_DEPTS.has(dk)) return DEPT_KIND[dk];
   for (const [k, re] of KINDS) if (re.test(text)) return k;
-  return d || "other";
+  return DEPT_KIND[dk] || "other";
 }
 
 // "5.99" · "9.99 lb." · "99¢ lb." · "2 for $4" · "5 for $5" · "$1.29/lb" · "BOGO"
@@ -70,7 +75,7 @@ async function marketBasket() {
     const depts = (await sel.locator("option").allTextContents()).map(s => s.trim()).filter(Boolean);
     log("Market Basket departments:", depts.join(", "), "| ends", ends || "?");
     for (const dept of depts) {
-      if (/featured/i.test(dept)) continue;            // the same items show in their own departments
+      if (/featured|loading/i.test(dept)) continue;            // the same items show in their own departments
       try {
         await sel.selectOption({ label: dept });
         await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
