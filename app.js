@@ -1,9 +1,9 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
-import { MORE_MEALS } from "./meals-more.js?v=61";
-import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=61";
-import { MEAL_VERSIONS } from "./meal-versions.js?v=61";
-import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=61";
-import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=61";
+import { MORE_MEALS } from "./meals-more.js?v=62";
+import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=62";
+import { MEAL_VERSIONS } from "./meal-versions.js?v=62";
+import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=62";
+import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=62";
 import {
   getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
   createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail,
@@ -217,7 +217,7 @@ function setTheme(t) {
   try { t === "auto" ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, t); } catch (e) {}
   if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
 }
-const APP_VERSION = "2026.12.15-61";
+const APP_VERSION = "2026.12.15-62";
 const RULES_VERSION = "v18";   // must match the _rules/{v} line in firestore.rules
 // Asks Firebase whether the newest rules are published: true, false, or null when offline.
 async function checkRules() {
@@ -5617,6 +5617,22 @@ const DEAL_STYLES = [
   { k: "mix", e: "🎲", name: "Mix", rule: "Mix it up across the days: a couple of cheap nights, a meat-heavy night, a special night and high-protein nights. Say which style each meal is." }
 ];
 const DEALS_MAX = 200;
+// Each store's own flyer page (checked Dec 15, 2026). Stop & Shop asks you to pick your store the first time.
+const STORE_FLYERS = [
+  { name: "Market Basket", url: "https://www.shopmarketbasket.com/weekly-flyer/" },
+  { name: "Stop & Shop", url: "https://stopandshop.com/savings/weekly-ad/grid-view" },
+  { name: "Shaw's", url: "https://www.shaws.com/weeklyad" },
+  { name: "Aldi", url: "https://www.aldi.us/store/aldi/pages/weekly-specials" },
+  { name: "Price Rite", url: "https://www.priceritemarketplace.com/circulars" }
+];
+async function openFlyers() {
+  const pick = await choose("🔗 Open a store's flyer", "The flyer opens in a new tab. Screenshot each page you want, come back here, then tap 📸 Read a flyer → 🖼️ Choose photo.",
+    [...STORE_FLYERS.map(f => ({ label: f.name, value: f.name })), { label: "Cancel", value: null }]);
+  const f = STORE_FLYERS.find(x => x.name === pick);
+  if (!f) return;
+  lsSet("flyerStore", f.name);
+  window.open(f.url, "_blank", "noopener");
+}
 const ANY_STORE = "Unknown store";
 function loadDeals() {
   let a = [];
@@ -5665,6 +5681,7 @@ function dealsCard() {
       : "Snap or paste a store's weekly flyer. Breezy pulls out the sale prices, then plans meals around them with portions for your family." }),
     deals.length ? h("div", { class: "grow" }, topDeals(deals).map(dealTile)) : null,
     h("div", { class: "actions", style: "flex-wrap:wrap;margin-top:8px" },
+      h("button", { class: "btn", type: "button", text: "🔗 Open flyers", onclick: openFlyers }),
       h("button", { class: "btn" + (deals.length ? "" : " primary"), type: "button", text: "📸 Read a flyer", onclick: readFlyer }),
       deals.length ? h("button", { class: "btn primary", type: "button", text: "🍽️ Plan meals", onclick: planFromDeals }) : null),
     plan ? h("button", { class: "link", type: "button", style: "display:block", text: `📋 Open your last deal plan (${plan.meals.length} meals)`, onclick: () => showDealPlan(plan) }) : null);
@@ -5745,7 +5762,7 @@ async function readFlyer() {
     return;
   }
   p.close();
-  const store = clip(res && res.store || "", 60);
+  const store = clip(res && res.store || lsGet("flyerStore") || "", 60);
   const ends = isDay(res && res.ends) ? res.ends : "";
   const found = (Array.isArray(res && res.deals) ? res.deals : []).slice(0, 120).map(x => cleanDeal(x, store, ends)).filter(Boolean);
   if (!found.length) {
@@ -5807,6 +5824,7 @@ function openDeals() {
     if (!deals.length) { put(s.body, h("div", { class: "empty small" }, h("b", { text: "No deals saved" }), "Read a flyer to add some.")); return; }
     put(s.body,
       h("div", { class: "actions", style: "margin-bottom:8px" },
+        h("button", { class: "btn", type: "button", text: "🔗 Open flyers", onclick: openFlyers }),
         h("button", { class: "btn", type: "button", text: "📸 Read a flyer", onclick: () => { s.close(); readFlyer(); } }),
         h("button", { class: "btn primary", type: "button", text: "🍽️ Plan meals", onclick: () => { s.close(); planFromDeals(); } })),
       dealStores(deals).map(st => {
