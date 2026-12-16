@@ -1,9 +1,9 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
-import { MORE_MEALS } from "./meals-more.js?v=62";
-import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=62";
-import { MEAL_VERSIONS } from "./meal-versions.js?v=62";
-import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=62";
-import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=62";
+import { MORE_MEALS } from "./meals-more.js?v=63";
+import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=63";
+import { MEAL_VERSIONS } from "./meal-versions.js?v=63";
+import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=63";
+import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=63";
 import {
   getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
   createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail,
@@ -217,7 +217,7 @@ function setTheme(t) {
   try { t === "auto" ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, t); } catch (e) {}
   if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
 }
-const APP_VERSION = "2026.12.15-62";
+const APP_VERSION = "2026.12.15-63";
 const RULES_VERSION = "v18";   // must match the _rules/{v} line in firestore.rules
 // Asks Firebase whether the newest rules are published: true, false, or null when offline.
 async function checkRules() {
@@ -5681,9 +5681,9 @@ function dealsCard() {
       : "Snap or paste a store's weekly flyer. Breezy pulls out the sale prices, then plans meals around them with portions for your family." }),
     deals.length ? h("div", { class: "grow" }, topDeals(deals).map(dealTile)) : null,
     h("div", { class: "actions", style: "flex-wrap:wrap;margin-top:8px" },
-      h("button", { class: "btn", type: "button", text: "🔗 Open flyers", onclick: openFlyers }),
       h("button", { class: "btn" + (deals.length ? "" : " primary"), type: "button", text: "📸 Read a flyer", onclick: readFlyer }),
       deals.length ? h("button", { class: "btn primary", type: "button", text: "🍽️ Plan meals", onclick: planFromDeals }) : null),
+    h("button", { class: "link", type: "button", style: "display:block", text: "🔗 Open a store's flyer", onclick: openFlyers }),
     plan ? h("button", { class: "link", type: "button", style: "display:block", text: `📋 Open your last deal plan (${plan.meals.length} meals)`, onclick: () => showDealPlan(plan) }) : null);
 }
 function dealTile(d) {
@@ -5823,10 +5823,10 @@ function openDeals() {
     const deals = loadDeals();
     if (!deals.length) { put(s.body, h("div", { class: "empty small" }, h("b", { text: "No deals saved" }), "Read a flyer to add some.")); return; }
     put(s.body,
-      h("div", { class: "actions", style: "margin-bottom:8px" },
-        h("button", { class: "btn", type: "button", text: "🔗 Open flyers", onclick: openFlyers }),
+      h("div", { class: "actions" },
         h("button", { class: "btn", type: "button", text: "📸 Read a flyer", onclick: () => { s.close(); readFlyer(); } }),
         h("button", { class: "btn primary", type: "button", text: "🍽️ Plan meals", onclick: () => { s.close(); planFromDeals(); } })),
+      h("button", { class: "link", type: "button", style: "display:block;margin-bottom:4px", text: "🔗 Open a store's flyer", onclick: openFlyers }),
       dealStores(deals).map(st => {
         const mine = deals.filter(d => (d.store || ANY_STORE) === st);
         const end = mine.map(d => d.ends).filter(Boolean).sort()[0];
