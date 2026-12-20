@@ -1,9 +1,9 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
-import { MORE_MEALS } from "./meals-more.js?v=64";
-import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=64";
-import { MEAL_VERSIONS } from "./meal-versions.js?v=64";
-import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=64";
-import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=64";
+import { MORE_MEALS } from "./meals-more.js?v=65";
+import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=65";
+import { MEAL_VERSIONS } from "./meal-versions.js?v=65";
+import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=65";
+import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=65";
 import {
   getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
   createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail,
@@ -217,7 +217,7 @@ function setTheme(t) {
   try { t === "auto" ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, t); } catch (e) {}
   if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
 }
-const APP_VERSION = "2026.12.16-64";
+const APP_VERSION = "2026.12.20-65";
 const RULES_VERSION = "v18";   // must match the _rules/{v} line in firestore.rules
 // Asks Firebase whether the newest rules are published: true, false, or null when offline.
 async function checkRules() {
@@ -868,16 +868,18 @@ function subscribeAll() {
   subs.push(onSnapshot(nutCol(), { includeMetadataChanges: true }, nutFromCloud, e => { console.warn("label sync", e); }));
   subs.push(onSnapshot(priceCol(), snap => {
     S.prices = new Map(snap.docs.map(d => [d.id, { ...d.data(), id: d.id }]));
+    if (!snap.metadata.fromCache) lookBackUsual();
     if (S.ready.items && S.tab === "list") renderList();
   }, e => { console.warn("price history", e); }));
 
-  S.usual = new Map(); S.usualReady = false; S.aliasShared = {};
+  S.usual = new Map(); S.usualReady = false; S.usualErr = ""; S.aliasShared = {};
   subs.push(onSnapshot(query(hcol("usual"), orderBy("t", "desc"), limit(400)), snap => {
     S.usual = new Map(snap.docs.map(d => [d.id, { ...d.data(), id: d.id }]));
-    S.usualReady = true;
+    S.usualReady = true; S.usualErr = "";
+    if (!snap.metadata.fromCache) lookBackUsual();
     if (S.ready.items && S.tab === "list") renderList();
     if (usualSheet) usualSheet();
-  }, e => { console.warn("usual items", e); }));
+  }, e => { console.warn("usual items", e); S.usualErr = e.code || "error"; if (usualSheet) usualSheet(); }));
   subs.push(onSnapshot(hcol("aliases"), aliasesFromCloud, e => { console.warn("receipt matches", e); }));
 
   subs.push(onSnapshot(hcol("events"), snap => {
@@ -1670,6 +1672,7 @@ function openListItem(it) {
 async function clearChecked() {
   const done = S.listItems.filter(i => i.inCart);
   if (!done.length) return;
+  notePurchases(done.map(i => ({ name: i.name, store: i.store, inv: i.inventoryId })));   // same-trip check-offs are only counted once
   const listId = S.listId;
   const copies = done.map(({ id, ...data }) => ({ id, data }));
   try { await commitOps(copies.map(c => b => b.delete(itemDoc(listId, c.id)))); } catch (e) { return fail(e); }
@@ -7739,6 +7742,55 @@ function usualRhythm(u) {
   if (every < 2 * 864e5 || every > 60 * 864e5) return null;
   return { every, last: ds[ds.length - 1], times: ds.length };
 }
+// Look back: receipts you've scanned are in your price history with their dates. Turn each one into a purchase,
+// once per phone per household (or when asked), so the rhythm starts from what you already bought.
+let lookBackRan = false;
+function lookBackUsual(force) {
+  if (!uid() || !S.hid || !S.usualReady || !S.usual || !S.prices) return 0;
+  const flag = "usualBack:" + S.hid;
+  if (!force && (lookBackRan || lsGet(flag))) return 0;
+  lookBackRan = true;
+  const cutoff = Date.now() - USUAL_DAYS * 864e5, ops = [];
+  let added = 0;
+  S.prices.forEach(pd => {
+    const pts = Array.isArray(pd.pts) ? pd.pts.filter(x => x && x.src === "receipt" && typeof x.d === "number" && x.d >= cutoff) : [];
+    if (!pts.length) return;
+    const k = usualKey(pd.name);
+    if (!k) return;
+    const old = S.usual.get(k);
+    const ds = (old && Array.isArray(old.ds) ? old.ds : []).filter(d => typeof d === "number");
+    let store = old && old.s, last = 0;
+    pts.sort((a, b) => a.d - b.d).forEach(x => {
+      if (ds.some(d => Math.abs(d - x.d) < 2 * 864e5)) return;
+      ds.push(Math.round(x.d)); added++;
+      if (x.d > last) { last = x.d; store = store || x.s; }
+    });
+    if (old && Array.isArray(old.ds) && ds.length === old.ds.length) return;
+    const keep = ds.sort((a, b) => a - b).slice(-USUAL_KEEP);
+    const data = { n: clip(old ? old.n : (foodName(pd.name) || pd.name), 120), s: clip(store || "", 80), i: clip((old && old.i) || "", 64), ds: keep, t: Math.max(...keep), by: uid() };
+    S.usual.set(k, { ...data, id: k });
+    ops.push(b => b.set(hdoc("usual", k), data));
+  });
+  lsSet(flag, "1");
+  if (ops.length) commitOps(ops.slice(0, 400)).catch(e => console.warn("usual look back", e));
+  return added;
+}
+// How fast it runs out: the usual gap, and how close it is to running out now.
+function burnRate(u) {
+  const ds = (u.ds || []).slice().sort((a, b) => a - b);
+  if (!ds.length) return null;
+  const last = ds[ds.length - 1], since = Date.now() - last;
+  if (ds.length < 2) return { times: 1, last, since };
+  const gaps = []; for (let i = 1; i < ds.length; i++) gaps.push(ds[i] - ds[i - 1]);
+  const every = median(gaps);
+  return { times: ds.length, last, since, every, sure: ds.length >= 3, left: every - since };
+}
+function burnText(r) {
+  if (!r || !r.every) return `bought once so far · ${ago(r.last)}`;
+  const d = Math.round(r.left / 864e5);
+  const when = d <= 0 ? "probably running low now" : d === 1 ? "likely runs out tomorrow" : `likely runs out in about ${d} days`;
+  return `${r.sure ? "runs out " + everyText(r.every) : "about " + Math.max(1, Math.round(r.every / 864e5)) + " days between the 2 buys so far"} · ${when}`;
+}
 function usualSnoozes() { try { return JSON.parse(lsGet("usualSnooze") || "{}") || {}; } catch (e) { return {}; } }
 function dueUsual(store) {
   if (!S.usual) return [];
@@ -7785,8 +7837,19 @@ function openUsual() {
   const draw = () => {
     if (s.closed) return;
     s.body.textContent = "";
+    if (S.usualErr) {
+      put(s.body, h("div", { class: "empty small" }, emptyArt("🔒"), h("b", { text: "Purchase history can't save yet" }),
+        S.usualErr === "permission-denied"
+          ? "Your Firebase rules need publishing first. Copy all of firestore.rules into Firebase → Firestore Database → Rules, tap Publish, then reopen the app. Until then, nothing you check off is being remembered."
+          : "The app couldn't load your purchase history. Check your connection and reopen this."));
+      return;
+    }
     const due = dueUsual();
-    const all = S.usual ? [...S.usual.entries()].map(([k, u]) => ({ key: k, u, r: usualRhythm(u) })).filter(x => x.r).sort((a, b) => a.r.every - b.r.every) : [];
+    const all = S.usual ? [...S.usual.entries()].map(([k, u]) => ({ key: k, u, r: burnRate(u) })).filter(x => x.r)
+      .sort((a, b) => b.r.times - a.r.times || (a.r.every || 9e15) - (b.r.every || 9e15)) : [];
+    const row = x => h("div", { class: "cmprow" },
+      h("div", { style: "flex:1;min-width:0" }, h("b", { text: x.u.n }),
+        h("div", { class: "lmeta", text: `${x.r.times} time${x.r.times === 1 ? "" : "s"} · ${burnText(x.r)}${x.u.s ? " · " + x.u.s : ""}` })));
     put(s.body,
       due.length ? [h("p", { class: "lmeta", text: "Things your household buys on a rhythm that are due again and aren't on the list." }),
         h("div", { class: "gcard" }, due.map(x => h("div", { class: "cmprow" },
@@ -7797,11 +7860,19 @@ function openUsual() {
         due.length > 1 ? h("button", { class: "btn green block", type: "button", style: "margin-top:10px", text: `Add all ${due.length}`, onclick: () => due.forEach(addUsual) }) : null]
         : h("div", { class: "empty small" }, emptyArt(all.length ? "✅" : "🔁"), h("b", { text: all.length ? "Nothing due right now" : "Still learning your habits" }),
             all.length ? "When something you buy regularly is due again, it shows up here and on your list."
-              : "Check items off as you shop. Once you've bought something 3 times, the app learns how often you need it and reminds you when it's due."),
-      all.length ? h("details", { style: "margin-top:14px" }, h("summary", { class: "lmeta", text: `How often you buy things (${all.length})` }),
-        h("div", { class: "gcard" }, all.slice(0, 80).map(x => h("div", { class: "cmprow" },
-          h("div", { style: "flex:1;min-width:0" }, h("b", { text: x.u.n }), h("div", { class: "lmeta", text: `${everyText(x.r.every)} · ${x.r.times} times · last ${ago(x.r.last)}` }))))))
-        : h("p", { class: "note", text: "Learned from what gets checked off your lists and read off receipts. It needs about three purchases of something to spot a rhythm." }));
+              : "Check items off as you shop. Every check-off is saved with the date and store. After 3 buys of something, the app knows how fast it runs out and reminds you when it's due."),
+      all.length ? [h("h3", { style: "margin:16px 0 6px", text: "🛒 What you buy most" }),
+        h("p", { class: "lmeta", text: "How often each one comes back, from your check-offs and receipts. 3 or more buys gives a steady estimate." }),
+        h("div", { class: "gcard" }, all.slice(0, 15).map(row)),
+        all.length > 15 ? h("details", { style: "margin-top:8px" }, h("summary", { class: "lmeta", text: `Everything else (${all.length - 15})` }),
+          h("div", { class: "gcard" }, all.slice(15, 120).map(row))) : null] : null,
+      h("button", { class: "btn block", type: "button", style: "margin-top:14px", text: "🔎 Look back at past receipts", onclick: () => {
+        if (!S.usualReady || !S.prices) return toast("Still loading, try again in a moment");
+        const n = lookBackUsual(true);
+        toast(n ? `Found ${n} past purchase${n === 1 ? "" : "s"} on your receipts` : "No new purchases found on past receipts");
+        draw();
+      } }),
+      h("p", { class: "note", text: "Saved for a year and shared only with your household: each item, the dates it was bought (last 12) and where. Cleared lists aren't kept as lists, so the history comes from your check-offs and scanned receipts." }));
   };
   usualSheet = draw;
   s.onclose = () => { usualSheet = null; };
