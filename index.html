@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://www.gstatic.com https://apis.google.com https://www.google.com https://www.googleapis.com; connect-src 'self' https://raw.githubusercontent.com https://api.ocr.space https://world.openfoodfacts.org https://images.openfoodfacts.org https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://*.firebaseapp.com https://www.google.com https://apis.google.com; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-src https://*.firebaseapp.com https://accounts.google.com https://apis.google.com https://www.google.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
-<script src="fit.js?v=65"></script>
+<script src="fit.js?v=66"></script>
 <title>Visual Shopping List</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
@@ -644,6 +644,30 @@ button.havetag,button.need{border:0;cursor:pointer;min-height:0}
 .usualbar .nb-dot{background:var(--c3b82f6bg)}
 .shopusual{background:var(--ceff6ffbg);border-radius:12px;padding:8px 10px;margin:0 0 10px}
 .chips-wrap{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+/* 🧺 weekly check, regulars, counting */
+.wkgroup{margin-top:14px}
+.wkcard{box-shadow:none;border:1px solid var(--line);margin-top:6px}
+.wkrow{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:10px 12px;border-top:1px solid var(--line);width:100%;text-align:left}
+.wkrow:first-child{border-top:0}
+.wkrow.is-need{background:var(--primary-soft)}
+.wkbtn{border:0;border-top:1px solid var(--line);background:none}
+.wkname{flex:1 1 130px;min-width:0;display:flex;flex-direction:column;align-items:flex-start;border:0;background:none;padding:0;text-align:left}
+.wkname b{font-size:16px;overflow-wrap:anywhere}
+.wkans{display:flex;gap:6px;flex:none}
+.wkb{border:1.5px solid var(--line);background:var(--card);border-radius:999px;padding:6px 12px;min-height:42px;font-weight:700;font-size:14px;white-space:nowrap}
+.wkb.wkn.on,.wkb.lv-plenty.on{background:var(--primary);border-color:var(--primary);color:#fff}
+.wkb.wkh.on{background:var(--ink);border-color:var(--ink);color:var(--card)}
+.wkb.lv-low.on{border-color:var(--cfcd9a8bd);background:var(--cfff4e5bg);color:var(--c8a4b0afg)}
+.wkb.lv-out.on{border-color:var(--cf5c2b9bd);background:var(--cfdeceabg);color:var(--c9b2c1afg)}
+.wkrow .daysel{flex:none;width:auto;max-width:170px}
+.wkrow.pick{cursor:pointer}
+.wkkeep{display:flex;align-items:center;gap:6px;font-size:13.5px;color:var(--muted)}.wkkeep input{width:20px;height:20px;min-height:0}
+.wkleft{flex:none;font-size:14px;font-weight:700;color:var(--muted)}.wkleft.low{color:var(--c9b2c1afg)}
+.wkstick{bottom:-16px;margin:6px -16px -16px;padding:10px 16px 16px}
+.wkfine{margin-top:14px}.wkfine summary{cursor:pointer;min-height:36px;line-height:36px}
+.count .qty{margin:4px 0 0;width:auto;justify-content:flex-start;gap:0}.count .qty button{width:40px;height:40px;min-height:0;font-size:18px}.count .qty b{min-width:30px;text-align:center;font-size:16px}
+.plinks{gap:14px;justify-content:space-between}.plinks .link{white-space:nowrap;font-size:14.5px}
+.toast button{white-space:nowrap;flex:none}.toast{width:max-content;max-width:calc(100% - 24px)}
 .trip-card{padding:10px 12px;margin:0 0 12px}
 .trip-fields{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px}
 .trip-fields label{display:flex;flex-direction:column;gap:2px}
@@ -778,6 +802,6 @@ button.havetag,button.need{border:0;cursor:pointer;min-height:0}
 <div class="toast" id="toast" role="status"></div>
 
 <noscript><p style="padding:20px">This app needs JavaScript turned on.</p></noscript>
-<script type="module" src="app.js?v=65"></script>
+<script type="module" src="app.js?v=66"></script>
 </body>
 </html>

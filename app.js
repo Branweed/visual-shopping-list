@@ -1,9 +1,10 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
-import { MORE_MEALS } from "./meals-more.js?v=65";
-import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=65";
-import { MEAL_VERSIONS } from "./meal-versions.js?v=65";
-import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=65";
-import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=65";
+import { MORE_MEALS } from "./meals-more.js?v=66";
+import { SEASONAL_MEALS, SEASON_TAGS } from "./seasonal.js?v=66";
+import { MEAL_VERSIONS } from "./meal-versions.js?v=66";
+import { nutrition, HEALTH, foodOf } from "./nutrition.js?v=66";
+import { DAY, runout, guessLasts, packUse } from "./runout.js?v=66";
+import { DIETS, DIET_KEYS, dietStatus, applyDiet } from "./diets.js?v=66";
 import {
   getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
   createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail,
@@ -51,7 +52,7 @@ const S = {
   calMonth: new Date(), calDay: dateKey(new Date()),
   ready: { inv: false, items: false }, busyLeaving: false,
   aisleShared: new Map(), aisleMine: new Map(),
-  usual: null, aliasShared: {}
+  usual: null, aliasShared: {}, regs: new Map(), regReady: false, regErr: ""
 };
 const uid = () => (S.user ? S.user.uid : null);
 const MAX_PEOPLE = 50;   // most people a recipe can be sized for
@@ -217,8 +218,8 @@ function setTheme(t) {
   try { t === "auto" ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, t); } catch (e) {}
   if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
 }
-const APP_VERSION = "2026.12.20-65";
-const RULES_VERSION = "v18";   // must match the _rules/{v} line in firestore.rules
+const APP_VERSION = "2026.12.24-66";
+const RULES_VERSION = "v19";   // must match the _rules/{v} line in firestore.rules
 // Asks Firebase whether the newest rules are published: true, false, or null when offline.
 async function checkRules() {
   try { await getDocFromServer(doc(db, "_rules", RULES_VERSION)); return true; }
@@ -880,6 +881,8 @@ function subscribeAll() {
     if (S.ready.items && S.tab === "list") renderList();
     if (usualSheet) usualSheet();
   }, e => { console.warn("usual items", e); S.usualErr = e.code || "error"; if (usualSheet) usualSheet(); }));
+  loadRegs();
+  subs.push(onSnapshot(hcol("regulars"), regsFromCloud, e => { console.warn("regulars", e); S.regErr = e.code || "error"; regsChanged(); }));
   subs.push(onSnapshot(hcol("aliases"), aliasesFromCloud, e => { console.warn("receipt matches", e); }));
 
   subs.push(onSnapshot(hcol("events"), snap => {
@@ -1008,7 +1011,7 @@ async function deleteHouseholdData(hid, report) {
   const base = ["households", hid];
   const ops = [];
   report && report("Gathering everything…");
-  for (const c of ["events", "pantry", "nutrition", "trips", "usual", "aliases"]) (await getDocsFromServer(collection(db, ...base, c))).forEach(d => ops.push(b => b.delete(d.ref)));
+  for (const c of ["events", "pantry", "nutrition", "trips", "usual", "aliases", "regulars"]) (await getDocsFromServer(collection(db, ...base, c))).forEach(d => ops.push(b => b.delete(d.ref)));
   for (const l of (await getDocsFromServer(collection(db, ...base, "lists"))).docs) {
     (await getDocsFromServer(collection(db, ...base, "lists", l.id, "items"))).forEach(d => ops.push(b => b.delete(d.ref)));
     ops.push(b => b.delete(l.ref));
@@ -1384,6 +1387,9 @@ async function runSecurityCheck() {
     { t: "Other households' trips are private", expect: "deny", run: () => getDocsFromServer(query(collection(db, "households", rid(), "trips"), limit(1))) },
     { t: "Your trips and spending work", expect: "ok", run: () => getDocsFromServer(query(tripCol(), limit(1))),
       tip: "Publish the newest security rules (v18 adds trips, usual items and shared receipt matches)." },
+    { t: "Other households' regular items are private", expect: "deny", run: () => getDocsFromServer(query(collection(db, "households", rid(), "regulars"), limit(1))) },
+    { t: "Your regular items and run-out dates work", expect: "ok", run: () => getDocsFromServer(query(hcol("regulars"), limit(1))),
+      tip: "Publish the newest security rules (v19 adds regular items)." },
     { t: "Other households' pantries are private", expect: "deny", run: () => getDocsFromServer(query(collection(db, "households", rid(), "pantry"), limit(1))) },
     { t: "Your pantry works", expect: "ok", run: () => getDocsFromServer(query(pantryCol(), limit(1))),
       tip: "Publish the newest security rules (they add the pantry)." },
@@ -1476,7 +1482,7 @@ function addToList(item) {
       store: clip(item.store, 80) || "Other", addedAt: Date.now(), inCart: false, qty: 1,
       inventoryId: item.id || null, addedBy: uid(), ...(isPerLb(item) ? { per: "lb" } : {})
     }).catch(fail);
-    toast(`Added ${item.name} to ${listName()}`);
+    addedToast(item.name, item.id);
   }
 }
 
@@ -1497,8 +1503,7 @@ function renderList() {
   const items = S.listItems.map(listView);
   if (usualSheet) usualSheet();
   if (!items.length) {
-    const ub = usualBar();
-    if (ub) host.append(ub);
+    put(host, regBar() || usualBar(), regLinks());
     const fresh = !S.inventory.length;
     host.append(h("div", { class: "empty" }, emptyArt(fresh ? "🛒" : "✨"),
       h("b", { text: fresh ? "Let's make your first list" : "All clear, nothing to buy" }),
@@ -1518,8 +1523,7 @@ function renderList() {
     h("p", { class: "totnote", text: "Estimate before tax and bottle deposits." + (items.some(isPerLb) ? " ≈ items are sold by weight." : "") }));
   const cmp = compareBar(items);
   if (cmp) host.append(cmp);
-  const ub = usualBar();
-  if (ub) host.append(ub);
+  put(host, regBar() || usualBar(), regLinks());
   if (checked.length) host.append(h("div", { class: "links" },
     h("button", { class: "link", text: S.hideChecked ? `Show checked (${checked.length})` : "Hide checked",
       onclick: () => { S.hideChecked = !S.hideChecked; lsSet("hideChecked", S.hideChecked ? "1" : "0"); renderList(); } }),
@@ -1567,11 +1571,11 @@ function listRow(it) {
           if (w === undefined) return;
           const u = { inCart: true };
           if (w) u.lbs = w;
-          notePurchases([{ name: it.name, store: it.store, inv: it.inventoryId }], it.store);
+          notePurchases([{ name: it.name, store: it.store, inv: it.inventoryId, w: w || lbsOf(it) }], it.store);
           checkedOff(it, true);
           return updateDoc(itemDoc(S.listId, it.id), u).catch(fail);
         }
-        if (it.inCart) unnotePurchase(it.name); else notePurchases([{ name: it.name, store: it.store, inv: it.inventoryId }], it.store);
+        if (it.inCart) unnotePurchase(it.name); else notePurchases([{ name: it.name, store: it.store, inv: it.inventoryId, q: qtyOf(it) }], it.store);
         checkedOff(it, !it.inCart);
         updateDoc(itemDoc(S.listId, it.id), { inCart: !it.inCart }).catch(fail);
       } },
@@ -1582,7 +1586,7 @@ function listRow(it) {
         cheap ? h("span", { class: "hint cheap move", role: "button", tabindex: "0", "aria-label": `Move ${it.name} to ${cheap.s} for ${money(cheap.p)}`,
           onclick: e => { e.stopPropagation(); moveItems([{ it, s: cheap.s, p: cheap.p }], `${it.name} moved to ${cheap.s}`); } },
           `💡 ${money(cheap.p)}${isPerLb(it) ? "/lb" : ""} at ${cheap.s}`, h("u", { text: "Move" })) : null,
-        home && home.level === "plenty" ? h("div", { class: "hint home", text: `🏠 Pantry says you have some (${placeOf(home.where)[2].toLowerCase()})` }) : null),
+        home && home.level === "plenty" && !regLow(it.name, it.inventoryId) ? h("div", { class: "hint home", text: `🏠 Pantry says you have some (${placeOf(home.where)[2].toLowerCase()})` }) : null),
       aisleSign(it.aisle)),
     h("button", { class: "x", "aria-label": "Remove " + it.name, text: "✕", onclick: () => removeListItem(it) }));
 }
@@ -1635,6 +1639,7 @@ function removeListItem(it) {
   const { id, _orig, ...data } = it._orig || it;
   const listId = S.listId;
   deleteDoc(itemDoc(listId, id)).catch(fail);
+  if (!it.inCart) regUnOut(it.name, it.inventoryId, it.addedAt);
   toast(`Removed ${it.name}`, { label: "Undo", fn: () => setDoc(itemDoc(listId, id), { ...data, addedBy: uid() }).catch(fail) });
 }
 
@@ -1672,7 +1677,7 @@ function openListItem(it) {
 async function clearChecked() {
   const done = S.listItems.filter(i => i.inCart);
   if (!done.length) return;
-  notePurchases(done.map(i => ({ name: i.name, store: i.store, inv: i.inventoryId })));   // same-trip check-offs are only counted once
+  noteDone(done);   // anything already counted when it was checked off isn't counted again
   const listId = S.listId;
   const copies = done.map(({ id, ...data }) => ({ id, data }));
   try { await commitOps(copies.map(c => b => b.delete(itemDoc(listId, c.id)))); } catch (e) { return fail(e); }
@@ -1704,6 +1709,8 @@ function listMenu() {
   s.body.append(h("div", { class: "menu" },
     row("📤  Share list", shareList),
     row("💵  Spending & trips", openSpending),
+    row("🧺  Weekly check", weeklyCheck),
+    row("🏁  Just ran out", ranOut),
     row("🔁  Usual items", openUsual),
     row("✏️  Rename list", renameList),
     row("🧹  Clear checked items", clearChecked),
@@ -1727,6 +1734,7 @@ async function deleteList() {
   const id = S.listId;
   try {
     const snap = await getDocs(itemsCol(id));
+    noteDone(snap.docs.map(d => d.data()).filter(i => i.inCart));   // deleting a list keeps what was bought on it
     await commitOps(snap.docs.map(d => b => b.delete(d.ref)));
     await deleteDoc(hdoc("lists", id));
   } catch (e) { return fail(e); }
@@ -1742,11 +1750,12 @@ $("#quickForm").addEventListener("submit", e => {
   if (!name || !S.hid) return;
   const matches = S.inventory.filter(i => norm(i.name) === norm(name));
   const pick = matches.find(i => i.store === S.store) || matches[0];
-  if (pick) addToList(pick);
+  const reg = pick ? null : regFor(name);   // "milk" means the milk you always buy
+  if (pick || reg) addToList(pick || regItem(S.regs.get(reg)));
   else {
     addDoc(itemsCol(S.listId), { name, aisle: "", price: "", image: "", store: clip(S.store, 80) || "Other",
       addedAt: Date.now(), inCart: false, qty: 1, inventoryId: null, addedBy: uid() }).catch(fail);
-    toast(`Added ${name}`);
+    addedToast(name);
   }
   inp.value = "";
 });
@@ -1756,7 +1765,7 @@ $("#quickForm").addEventListener("submit", e => {
 // already knows (saved items, pantry, recipe ingredients) split a run-on "milk eggs bread" into three.
 const NUM_WORDS = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, couple: 2 };
 const VOICE_UNIT = /^(pounds?|lbs?|ounces?|oz|bags?|box|boxes|cans?|packs?|packages?|bottles?|jars?|gallons?|half|quarts?|loaf|loaves|bunch|bunches|heads?|cartons?|containers?|rolls?|dozen|pieces?|cases?|tubs?)$/;
-const VOICE_FILLER = /^(um+|uh+|okay|ok|so|i need|we need|we're out of|were out of|i want|get|grab|add|pick up|buy|some|more|also|please|the|of)\b\s*/;
+const VOICE_FILLER = /^(um+|uh+|okay|ok|so|i need|we need|(?:we're |we are |were |i'm |we )?(?:just |all )*(?:ran out of|out of|running low on|low on)|no more|i want|get|grab|add|pick up|buy|some|more|also|please|the|of)\b\s*/;
 const sing = w => w.length > 3 && /s$/.test(w) && !/ss$/.test(w) ? w.replace(/ies$/, "y").replace(/(ch|sh|x|o)es$/, "$1").replace(/s$/, "") : w;
 let voiceVocab = null;
 function voiceWords() {
@@ -3089,6 +3098,7 @@ function reviewScan(found, storeHint, photo, secs, opts = {}) {
         try { await addDoc(collection(db, "requests"), req); } catch (e) { console.warn(e); }
       }
     }
+    if (!opts.meals) chosen.forEach(r => regOut(r.match ? r.match.name : r.text, r.match && r.match.id));   // a regular on the list means it's needed; recipe ingredients don't
     toast(`Added ${chosen.length} item${chosen.length === 1 ? "" : "s"} to ${listName()}` + (made.length ? ` · ${made.length} new to fill in` : ""));
     setTab("list");
   }
@@ -4074,7 +4084,7 @@ function receiptReview(found, storeHint, info) {
       catch (e) { return fail(e); }
       tripMsg = est ? `Spent ${money(tot)} (list said ${money(est.total)})` : `Trip saved: ${money(tot)}`;
     }
-    if (store) notePurchases(rows.filter(r => r.match && !dupOf(r)).map(r => ({ name: r.match.name, store, inv: r.match.id })), store, trip.d);
+    if (store) notePurchases(rows.filter(r => r.match && !dupOf(r)).map(r => ({ name: r.match.name, store, inv: r.match.id, ...(r.lbs > 0 ? { w: +r.lbs } : { q: Math.max(1, Math.round(+r.qty || 1)) }) })), store, trip.d);
     const seen = rows.filter(r => r.match && !dupOf(r) && (r.on || !changed(r)));
     const jumps = await recordPrices(seen.map(r => ({ name: r.match.name, store, price: r.price, per: r.per === "lb" ? "lb" : (isPerLb(r.match) ? "lb" : ""), src: "receipt",
       was: r.match.store === store && (r.per === "lb") === isPerLb(r.match) ? r.match.price : "", wasAt: r.match.updatedAt || r.match.createdAt })));
@@ -6482,7 +6492,8 @@ function plannedCard() {
       h("div", { class: "plan-acts" },
         r ? h("button", { class: "btn", type: "button", text: "Open", onclick: () => openRecipe(r) }) : null,
         r && need.length ? h("button", { class: "btn violet", type: "button", text: "Add to list", onclick: () => recipesToList([{ name, ingredients: need }]) }) : null,
-        r && today ? h("button", { class: "btn green", type: "button", text: "▶ Cook", onclick: () => startCooking(r) }) : null));
+        r && today ? h("button", { class: "btn green", type: "button", text: "▶ Cook", onclick: () => startCooking(r) }) : null,
+        r && today && !mealAsked(ev) && mealUses(r).length ? h("button", { class: "btn", type: "button", text: "✓ We made it", onclick: () => usedInMeal(r, ev) }) : null));
   });
   return h("div", { class: "card planned" },
     h("div", { class: "ghead" }, h("h2", { text: "Coming up" }),
@@ -6873,6 +6884,7 @@ function drawCook() {
       })));
   } else if (CM.i >= total) {
     main = h("div", { class: "cm-main cm-done" }, h("p", { class: "cm-big", text: "All done. Enjoy! 🍽️" }),
+      mealUses(r).length ? h("button", { type: "button", class: "btn green", text: "🧺 Update what's left at home", onclick: e => { e.stopPropagation(); closeCook(); usedInMeal(r, tonightsEvent(r)); } }) : null,
       h("button", { type: "button", class: "btn primary", text: "Close cook mode", onclick: e => { e.stopPropagation(); closeCook(); } }));
   } else {
     const text = r.steps[CM.i];
@@ -6975,9 +6987,11 @@ function addNameToList(name) {
   const last = lsGet("lastStore");
   const pick = matches.find(i => i.store === last) || matches[0];
   if (pick) return addToList(pick);
+  const reg = regFor(name);
+  if (reg) return addToList(regItem(S.regs.get(reg)));
   addDoc(itemsCol(S.listId), { name: clip(name, 120), aisle: "", price: "", image: "", store: "Other",
     addedAt: Date.now(), inCart: false, qty: 1, inventoryId: null, addedBy: uid() }).catch(fail);
-  toast(`Added ${name} to ${listName()}`);
+  addedToast(name);
 }
 function pantryData(v) {
   const d = { name: clip(v.name, 120), where: PLACES.some(p => p[0] === v.where) ? v.where : "pantry", level: LEVELS.some(l => l[0] === v.level) ? v.level : "plenty",
@@ -6987,7 +7001,10 @@ function pantryData(v) {
   return d;
 }
 async function setLevel(p, level) {
-  try { await updateDoc(pantryDoc(p.id), { level, updatedAt: Date.now() }); } catch (e) { return fail(e); }
+  const now = Date.now(), key = regFor(p.name);
+  if (key && level === "out") saveReg(key, { outs: [...(S.regs.get(key).outs || []), now] });
+  if (key && level === "plenty") saveReg(key, { outs: (S.regs.get(key).outs || []).filter(d => now - d > 6e5) });   // just tapping past "out"
+  try { await updateDoc(pantryDoc(p.id), { level, updatedAt: now }); } catch (e) { return fail(e); }
   if (level === "plenty") return;
   toast(`${p.name}: ${levelName(level).toLowerCase()}`, { label: "Add to list", fn: () => addNameToList(p.name) });
 }
@@ -7021,13 +7038,15 @@ function renderPantry() {
   const shown = P.where === "all" ? all : all.filter(p => (p.where || "pantry") === P.where);
   const count = k => all.filter(p => (p.where || "pantry") === k).length;
 
+  // "🔁 about 3 days left" for regulars (the button already says low or out)
+  const left = p => { const k = p.level === "plenty" || !p.level ? regFor(p.name) : null, st = k && regState(k); return st && st.stock != null && st.p === p ? "🔁 " + leftText(st) : ""; };
   const row = p => h("div", { class: "pitem" + (p.level === "out" ? " out" : "") },
     h("button", { class: "pbody", type: "button", onclick: () => openPantryItem(p) },
       h("span", { class: "pplace", "aria-hidden": "true", text: placeOf(p.where)[1] }),
       h("span", { class: "ptext" },
         h("span", { class: "lname", text: p.name + (p.qty > 1 ? ` ×${p.qty}` : "") }),
-        (p.expires || p.note) ? h("span", { class: "lmeta" + (p.expires && daysUntil(p.expires) <= 2 && p.level !== "out" ? " soon" : "") },
-          [useByText(p), p.note].filter(Boolean).join(" · ")) : null)),
+        (p.expires || p.note || left(p)) ? h("span", { class: "lmeta" + (p.expires && daysUntil(p.expires) <= 2 && p.level !== "out" ? " soon" : "") },
+          [left(p), useByText(p), p.note].filter(Boolean).join(" · ")) : null)),
     h("button", { type: "button", class: "lvl " + (p.level || "plenty"), "aria-label": `${p.name}: ${levelName(p.level)}. Tap to change.`,
       text: levelName(p.level), onclick: () => setLevel(p, p.level === "plenty" ? "low" : p.level === "low" ? "out" : "plenty") }));
 
@@ -7037,6 +7056,10 @@ function renderPantry() {
       h("button", { class: "btn" + (checked ? " green" : ""), type: "button", onclick: putAway, disabled: !checked },
         checked ? `🧺 Put away groceries (${checked})` : "🧺 Put away groceries"),
       h("button", { class: "btn", type: "button", text: "🏷️ Scan", onclick: pantryScan })),
+    h("div", { class: "links plinks" },
+      h("button", { class: "link", type: "button", text: "🏁 Just ran out", onclick: ranOut }),
+      h("button", { class: "link", type: "button", text: "🏠 Count it all", onclick: countHome }),
+      h("button", { class: "link", type: "button", text: "🧺 Weekly check", onclick: weeklyCheck })),
     !checked && !all.length ? null : !checked ? h("p", { class: "lmeta", style: "margin:4px 2px 0", text: "After shopping, items you checked off on the list can go straight in here." }) : null,
     all.length ? null : h("div", { class: "empty" }, emptyArt("🥫"), h("b", { text: "Nothing in the pantry yet" }),
       "Add what's in your fridge, freezer and cupboards. Then Meals shows what you can cook with it, you get a nudge before food goes bad, and the list warns you before you buy something you already have.",
@@ -7088,6 +7111,7 @@ function openPantryItem(p, prefill) {
       h("div", { class: "menu", style: "margin-top:12px" },
         h("button", { class: "btn green", type: "button", text: editing ? "Save" : "Add to pantry", onclick: save }),
         h("button", { class: "btn", type: "button", text: "🛒 Add to shopping list", onclick: () => { addNameToList(v.name || (p && p.name)); } }),
+        editing ? (() => { const k = regFor(p.name); return h("button", { class: "btn", type: "button", text: k ? `🔁 Regular: ${lastsText(regState(k))}` : "🔁 Make it a regular", onclick: () => { editRegular(k || addRegular(p.name)); draw(); } }); })() : null,
         editing ? h("button", { class: "btn danger", type: "button", text: "✓ Used it up (remove)", onclick: usedUp }) : null));
   };
   async function save() {
@@ -7104,6 +7128,7 @@ function openPantryItem(p, prefill) {
   async function usedUp() {
     const { id, ...data } = p;
     s.close();
+    regOut(p.name, null, p.level || "plenty");
     try { await deleteDoc(pantryDoc(id)); } catch (e) { return fail(e); }
     toast(`Removed ${p.name}`, { label: "Add to list", fn: () => addNameToList(p.name) });
   }
@@ -7174,7 +7199,7 @@ async function pantryScan() {
     const c = await choose(have.name, `It's in the ${placeOf(have.where)[2].toLowerCase()} (${levelName(have.level).toLowerCase()}).`,
       [{ label: "I bought more", value: "more", cls: "green" }, { label: "Used it up", value: "gone" }, { label: "Edit", value: "edit" }, { label: "Cancel", value: null }]);
     if (c === "more") { updateDoc(pantryDoc(have.id), { level: "plenty", qty: Math.min(999, (have.level === "out" ? 0 : have.qty || 1) + 1), updatedAt: Date.now() }).catch(fail); toast(`${have.name}: plenty`); }
-    if (c === "gone") { deleteDoc(pantryDoc(have.id)).catch(fail); toast(`Removed ${have.name}`, { label: "Add to list", fn: () => addNameToList(have.name) }); }
+    if (c === "gone") { regOut(have.name, null, have.level || "plenty"); deleteDoc(pantryDoc(have.id)).catch(fail); toast(`Removed ${have.name}`, { label: "Add to list", fn: () => addNameToList(have.name) }); }
     if (c === "edit") openPantryItem(have);
     return;
   }
@@ -7702,6 +7727,7 @@ const usualKey = name => { const k = norm(foodName(name) || name).replace(/[^a-z
 const USUAL_KEEP = 12, USUAL_DAYS = 365;
 // items: [{ name, store, inv }] bought at `when`
 function notePurchases(items, store, when) {
+  regBought(items, when);   // regulars keep their own dates and amounts
   if (!uid() || !S.usual || !S.usualReady) return;   // not loaded yet: don't overwrite history we haven't seen
   when = Math.round(when || Date.now());
   const ops = [], seen = new Set();
@@ -7720,8 +7746,21 @@ function notePurchases(items, store, when) {
   }
   if (ops.length) commitOps(ops).catch(e => console.warn("usual items", e));
 }
+// Checked-off things leaving a list for good (cleared, or the whole list deleted). Whatever was counted when it
+// was checked off is skipped, even if that was days ago. The rest get the day this phone first saw them checked.
+function noteDone(items) {
+  const seen = boughtMap(), now = Date.now();
+  (items || []).forEach(i => {
+    const u = S.usual && S.usual.get(usualKey(i.name)), rk = regFor(i.name, i.inventoryId), since = i.addedAt || 0;
+    if (since && [...((u && u.ds) || []), ...(rk ? (S.regs.get(rk).got || []).map(b => b.d) : [])].some(d => d >= since)) return;
+    const saw = seen[norm(i.name)];
+    if (!saw && now - since > 14 * DAY) return;   // an old list: no telling when it was bought
+    notePurchases([{ name: i.name, store: i.store, inv: i.inventoryId, ...(isPerLb(i) ? { w: lbsOf(i) } : { q: qtyOf(i) }) }], i.store, saw && saw.t >= since ? saw.t : now);
+  });
+}
 // Unchecked right after checking it? That wasn't a purchase.
 function unnotePurchase(name) {
+  regUnbought(name);
   const k = usualKey(name), old = S.usual && S.usual.get(k);
   if (!old || !old.ds || !old.ds.length) return;
   const last = Math.max(...old.ds);
@@ -7793,18 +7832,23 @@ function burnText(r) {
 }
 function usualSnoozes() { try { return JSON.parse(lsGet("usualSnooze") || "{}") || {}; } catch (e) { return {}; } }
 function dueUsual(store) {
-  if (!S.usual) return [];
   const now = Date.now(), snooze = usualSnoozes();
   const onList = new Set((S.listItems || []).map(i => usualKey(i.name)));
   const out = [];
-  S.usual.forEach((u, k) => {
+  activeRegs().forEach(([k, r]) => {   // regulars go by what's actually left
+    if ((snooze[k] && snooze[k] > now) || (store && (r.s || "") !== store) || regListed(k)) return;
+    const st = regState(k);
+    if (regRuns(st)) out.push({ key: k, u: { n: r.n, s: r.s, i: r.i }, every: st.unit * st.typical, last: st.last || st.due, since: now - (st.last || st.due) });
+  });
+  S.usual && S.usual.forEach((u, k) => {
     const r = usualRhythm(u);
+    if (regFor(u.n, u.i, true)) return;
     if (!r || onList.has(k) || (snooze[k] && snooze[k] > now)) return;
     if (store && (u.s || "") !== store) return;
     const since = now - r.last;
     if (since < r.every * 0.85 || since > r.every * 3) return;
     const home = pantryMatch(u.n);
-    if (home && home.level === "plenty") return;
+    if (home && home.level === "plenty" && now - (home.updatedAt || 0) < r.every * 0.85) return;   // "plenty" goes stale once it's had time to run out
     out.push({ key: k, u, ...r, since });
   });
   return out.sort((a, b) => b.since / b.every - a.since / a.every);
@@ -7837,10 +7881,13 @@ function openUsual() {
   const draw = () => {
     if (s.closed) return;
     s.body.textContent = "";
+    put(s.body, h("div", { class: "actions", style: "margin:0 0 12px" },
+      h("button", { class: "btn green", type: "button", text: "🧺 Weekly check", onclick: () => { s.close(); weeklyCheck(); } }),
+      h("button", { class: "btn", type: "button", text: activeRegs().length ? `My regulars (${activeRegs().length})` : "Pick regulars", onclick: () => { s.close(); activeRegs().length ? myRegulars() : pickRegulars(); } })));
     if (S.usualErr) {
       put(s.body, h("div", { class: "empty small" }, emptyArt("🔒"), h("b", { text: "Purchase history can't save yet" }),
         S.usualErr === "permission-denied"
-          ? "Your Firebase rules need publishing first. Copy all of firestore.rules into Firebase → Firestore Database → Rules, tap Publish, then reopen the app. Until then, nothing you check off is being remembered."
+          ? "Your Firebase rules need publishing first. Copy all of firestore.rules into Firebase → Firestore Database → Rules, tap Publish, then reopen the app. Until then, only your regulars are remembered, on this phone."
           : "The app couldn't load your purchase history. Check your connection and reopen this."));
       return;
     }
@@ -7879,6 +7926,593 @@ function openUsual() {
   draw();
 }
 let usualSheet = null;
+
+/* =====================================================================
+   🧺 REGULARS: things you never want to run out of (households/{hid}/regulars, rules v19).
+   Each one remembers when it was bought (and how many), when it ran out and when someone said
+   "still have it". runout.js turns that into "about 3 days left"; every answer makes it closer.
+   Kept on this phone too, so it works before the rules are published and uploads itself after.
+   ===================================================================== */
+const REG_KEEP = 12;
+const LAST_CHOICES = [[3, "3 days"], [5, "5 days"], [7, "1 week"], [10, "10 days"], [14, "2 weeks"], [21, "3 weeks"], [30, "1 month"], [45, "6 weeks"], [60, "2 months"], [90, "3 months"], [180, "6 months"]];
+const STARTER_ITEMS = ["Milk", "Eggs", "Bread", "Butter", "Cheese", "Bananas", "Chicken", "Ground beef", "Cereal", "Coffee", "Juice", "Rice", "Pasta", "Toilet paper", "Paper towels", "Trash bags", "Dish soap", "Laundry detergent", "Wipes", "Dog food", "Cat food", "Cat litter"];
+let regDirty = new Set(), regSheet = null;   // regSheet: redraws whichever regulars sheet is open
+// Same thing under another name: "Whole Milk (1 gal)" and "milk" match, "Chocolate milk" doesn't.
+const ingKeys = new Map();
+function ingKey(name) {
+  const n = norm(name);
+  if (!ingKeys.has(n)) {
+    if (ingKeys.size > 3000) ingKeys.clear();
+    ingKeys.set(n, termsOf(foodName(name) || name).filter(w => !PREP_WORDS.has(w) || w === "ground").sort().join(" ") || n);
+  }
+  return ingKeys.get(n);
+}
+const regStore = () => "regulars:" + S.hid;
+function loadRegs() {
+  S.regs = new Map(); S.regReady = false; S.regErr = ""; regDirty = new Set();
+  try {
+    const v = JSON.parse(lsGet(regStore()) || "null");
+    if (v && v.m) { S.regs = new Map(Object.entries(v.m)); regDirty = new Set((v.d || []).filter(k => S.regs.has(k))); }
+  } catch (e) {}
+}
+const saveRegsHere = () => lsSet(regStore(), JSON.stringify({ m: Object.fromEntries(S.regs), d: [...regDirty] }));
+function regsChanged() {
+  if (S.ready.items && S.tab === "list") renderList();
+  if (S.tab === "pantry") renderPantry();
+  if (regSheet) regSheet();
+}
+function regsFromCloud(snap) {
+  const cached = snap.metadata.fromCache;
+  if (cached && !snap.docs.length) return;   // nothing saved offline yet: keep what this phone knows
+  const cloud = new Map(snap.docs.map(d => [d.id, d.data()])), send = [];
+  regDirty.forEach(k => {   // changed on this phone while the cloud was out of reach: the newer one wins
+    const mine = S.regs.get(k), theirs = cloud.get(k);
+    if (mine && (!theirs || (mine.t || 0) > (theirs.t || 0))) { cloud.set(k, mine); send.push(k); }
+  });
+  S.regs = cloud;
+  if (!cached) {
+    S.regReady = true; S.regErr = ""; regDirty = new Set();
+    if (send.length) commitOps(send.map(k => b => b.set(hdoc("regulars", k), { ...S.regs.get(k), by: uid() })))
+      .catch(e => { console.warn("regulars", e); send.forEach(k => regDirty.add(k)); saveRegsHere(); });
+  }
+  saveRegsHere();
+  regsChanged();
+}
+function saveReg(key, patch) {
+  const o = S.regs.get(key) || {}, now = Date.now(), v = { ...o, ...patch };
+  const buy = b => ({ d: Math.round(b.d), ...(b.q > 0 ? { q: Math.min(99, b.q) } : {}), ...(b.w > 0 ? { w: Math.min(100, b.w) } : {}) });
+  const data = { n: clip(v.n, 120), s: clip(v.s, 80), i: clip(v.i, 64), on: v.on !== false, days: Math.max(0, Math.min(365, Math.round(v.days || 0))), st: v.st || 0,
+    got: (v.got || []).slice().sort((a, b) => a.d - b.d).slice(-REG_KEEP).map(buy), outs: (v.outs || []).slice().sort((a, b) => a - b).slice(-REG_KEEP), kept: v.kept || 0, t: now, by: uid() };
+  if (v.left && v.left.d) data.left = { d: v.left.d, q: Math.max(0, Math.min(999, v.left.q || 0)) };
+  S.regs.set(key, data);
+  if (S.regReady) setDoc(hdoc("regulars", key), data).catch(e => { console.warn("regulars", e); regDirty.add(key); saveRegsHere(); });
+  else regDirty.add(key);
+  saveRegsHere();
+}
+const activeRegs = () => [...S.regs.entries()].filter(([, r]) => r.on);
+// The regular this name (or saved item) belongs to, or null. A short name like "milk" finds "Milk Lactaid" if that's the only milk.
+function regFor(name, inv, any) {
+  const k = usualKey(name), hit = S.regs.get(k), ok = r => r && (any || r.on);
+  if (ok(hit)) return k;
+  const list = any ? [...S.regs.entries()] : activeRegs(), ik = ingKey(name);
+  const byId = inv && list.find(([, r]) => r.i === inv);
+  if (byId) return byId[0];
+  const same = list.filter(([, r]) => ingKey(r.n) === ik);
+  if (same.length) return same[0][0];
+  const w = termsOf(foodName(name) || name);
+  if (!w.length || any) return null;
+  const longer = list.filter(([, r]) => { const rw = termsOf(foodName(r.n) || r.n); return rw.length > w.length && sameFood(name, r.n); });
+  return longer.length === 1 ? longer[0][0] : null;
+}
+// The pantry's entry for exactly this food (pantryMatch is looser: fine for recipes, not for counting).
+const pantryFor = name => { const k = ingKey(name); return (S.pantry || []).find(p => usualKey(p.name) === usualKey(name)) || (S.pantry || []).find(p => ingKey(p.name) === k) || null; };
+// Everything known about when it was bought: this list's check-offs plus the older purchase history.
+function regBuys(key, r) {
+  const out = (r.got || []).slice(), k = ingKey(r.n);
+  S.usual && S.usual.forEach((u, uk) => { if (uk === key || (ingKey(u.n) === k && !S.regs.has(uk))) (u.ds || []).forEach(d => out.push({ d })); });
+  return out;
+}
+function regState(key) {
+  const r = S.regs.get(key), p = pantryFor(r.n);
+  return { key, r, p, ...runout({ buys: regBuys(key, r), outs: r.outs, kept: r.kept, left: r.left, days: r.days, st: r.st, shelf: p ? { level: p.level || "plenty", t: p.updatedAt || p.addedAt || 0 } : null }) };
+}
+const regListed = key => (S.listItems || []).find(i => !i.inCart && regFor(i.name, i.inventoryId) === key) || null;
+const regRuns = st => st.stock != null && (!!st.said || st.due <= Date.now() + 2 * DAY);   // low, out, or about to be
+const regLow = (name, inv) => { const k = regFor(name, inv); return !!k && regRuns(regState(k)); };
+const spanText = ms => { const d = Math.max(1, Math.round(ms / DAY)); return d === 1 ? "a day" : d < 14 ? `${d} days` : d < 60 ? `${Math.round(d / 7)} weeks` : `${Math.round(d / 30)} months`; };
+function leftText(st) {
+  if (st.stock == null) return "not counted yet";
+  if (st.said === "out") return `ran out ${ago(st.due)}`;
+  if (st.said === "low") return "running low";
+  const d = Math.round((st.due - Date.now()) / DAY);
+  return d <= 0 ? "probably out by now" : `about ${spanText(st.due - Date.now())} left`;
+}
+const lastsText = st => (st.sure ? "lasts about " : "might last about ") + spanText(st.unit * st.typical);
+
+// Bought: from a check-off, a receipt, or clearing a list.
+function regBought(items, when) {
+  when = Math.round(when || Date.now());
+  (items || []).forEach(x => {
+    const key = regFor(x.name, x.inv);
+    if (!key) return;
+    const r = S.regs.get(key), got = (r.got || []).map(b => ({ ...b })), same = got.find(b => Math.abs(b.d - when) < 2 * DAY);
+    const amt = x.w > 0 ? { w: x.w } : x.q > 0 ? { q: x.q } : {};
+    if (same) { if (!(amt.w > (same.w || 0)) && !(amt.q > (same.q || 0))) return; Object.assign(same, amt); }
+    else got.push({ d: when, ...amt });
+    saveReg(key, { got, s: r.s || x.store || "", i: r.i || x.inv || "" });
+  });
+}
+function regUnbought(name, inv) {
+  const key = regFor(name, inv), r = key && S.regs.get(key);
+  if (!r || !(r.got || []).length) return;
+  const last = r.got.reduce((a, b) => b.d > a.d ? b : a);
+  if (Date.now() - last.d < 6 * 3600e3) saveReg(key, { got: r.got.filter(b => b !== last) });
+}
+// It ran out (or is needed). Returns { text, undo }, or null if it isn't a regular or that's already known.
+function regOut(name, inv, level = "low") {
+  const key = regFor(name, inv);
+  if (!key) return null;
+  const st = regState(key), r = st.r, p = st.p, now = Date.now();
+  if (st.said === "out" && !(st.last && !(r.outs || []).some(d => d > st.last))) return null;
+  const before = (r.outs || []).slice(), was = p && { level: p.level || "plenty", updatedAt: p.updatedAt || now };
+  saveReg(key, { outs: [...before, now] });
+  if (p && p.level !== "out" && p.level !== level) updateDoc(pantryDoc(p.id), { level, updatedAt: now }).catch(e => console.warn("pantry", e));
+  return { key, text: st.last && now - st.last > DAY ? `lasted ${spanText(now - st.last)}` : "", undo: () => {
+    saveReg(key, { outs: before });
+    if (was) updateDoc(pantryDoc(p.id), was).catch(e => console.warn("pantry", e));
+    regsChanged();
+  } };
+}
+// Taken back off the list without buying it: then it hadn't run out.
+function regUnOut(name, inv, since) {
+  const key = regFor(name, inv), r = key && S.regs.get(key);
+  if (!r) return;
+  const outs = (r.outs || []).filter(d => d < (since || 0) - 5000);
+  if (outs.length !== (r.outs || []).length) saveReg(key, { outs });
+}
+function regKept(key) {
+  const st = regState(key), now = Date.now(), p = st.p;
+  const outs = (st.r.outs || []).filter(d => d <= st.last);   // said out by mistake since the last buy? It wasn't.
+  saveReg(key, { kept: now, outs });
+  if (p && p.level && p.level !== "plenty") updateDoc(pantryDoc(p.id), { level: "plenty", updatedAt: now }).catch(e => console.warn("pantry", e));
+}
+function addedToast(name, inv) {
+  const o = regOut(name, inv);
+  toast(`Added ${name}${o && o.text ? ` · ${o.text}` : ` to ${listName()}`}`, o ? { label: "Not out yet", fn: o.undo } : null);
+}
+// What this phone already knows about past buys: receipts, and things checked off in the last two weeks.
+function pastBuys(name) {
+  const k = ingKey(name), out = [], cutoff = Date.now() - USUAL_DAYS * DAY;
+  S.prices && S.prices.forEach(pd => { if (ingKey(pd.name) === k) (pd.pts || []).forEach(x => { if (x && x.src === "receipt" && x.d > cutoff) out.push({ d: x.d }); }); });
+  Object.values(boughtMap()).forEach(b => { if (b && b.t && ingKey(b.n) === k) out.push({ d: b.t }); });
+  return out.sort((a, b) => a.d - b.d);
+}
+function addRegular(name, opt = {}) {
+  const n = clip(foodName(name) || name, 120), key = regFor(name, opt.i, true) || usualKey(name);
+  if (!key || !n) return null;
+  const old = S.regs.get(key) || {};
+  const inv = regItem({ n, i: opt.i || old.i || "", s: opt.s || old.s || "" });
+  const got = (old.got || []).slice();
+  pastBuys(name).forEach(b => { if (!got.some(g => Math.abs(g.d - b.d) < 2 * DAY)) got.push(b); });
+  saveReg(key, { ...old, n: old.n || n, s: opt.s || old.s || inv.store || "", i: opt.i || old.i || inv.id || "", on: true, got,
+    days: opt.days != null ? opt.days : old.days || 0, st: opt.days ? Date.now() : old.st || 0 });
+  return key;
+}
+// The saved item to put on the list for a regular (its store, aisle, price and photo), or just its name.
+function regItem(r) {
+  const k = usualKey(r.n), same = S.inventory.filter(i => usualKey(i.name) === k), last = lsGet("lastStore");
+  return (r.i && S.inventory.find(i => i.id === r.i)) || same.find(i => i.store === r.s) || same.find(i => i.store === last) || same[0] ||
+    { name: r.n, store: r.s || "Other", aisle: "", price: "", image: "" };
+}
+// Adds several things in one go, quietly. Things already on the list stay as they are.
+async function addManyToList(items) {
+  const ops = [];
+  items.forEach((item, n) => {
+    const on = findOnList(item);
+    if (on) { if (on.inCart) ops.push(b => b.update(itemDoc(S.listId, on.id), { inCart: false, qty: 1 })); return; }
+    const ref = doc(itemsCol(S.listId));
+    ops.push(b => b.set(ref, { name: clip(item.name, 120), aisle: clip(item.aisle, 40), price: cleanPrice(item.price), image: cleanImage(item.image), store: clip(item.store, 80) || "Other",
+      addedAt: Date.now() + n, inCart: false, qty: 1, inventoryId: item.id || null, addedBy: uid(), ...(isPerLb(item) ? { per: "lb" } : {}) }));
+  });
+  if (ops.length) await commitOps(ops);
+}
+const itemNamed = name => { const m = S.inventory.filter(i => norm(i.name) === norm(name) || norm(foodName(i.name)) === norm(foodName(name))), last = lsGet("lastStore");
+  return m.find(i => i.store === last) || m[0] || { name: name.charAt(0).toUpperCase() + name.slice(1), store: "Other", aisle: "", price: "", image: "" }; };
+const regNote = () => S.regErr === "permission-denied"
+  ? h("p", { class: "note", text: "🔒 Saved on this phone only for now. To share it with your household, publish the newest firestore.rules (v19) in Firebase, then reopen the app." }) : null;
+const lastsSelect = (days, learned, onpick, label) => h("select", { class: "daysel", "aria-label": label, onchange: e => onpick(+e.target.value) },
+  h("option", { value: "0", text: learned || "Work it out for me", selected: !days }),
+  [...LAST_CHOICES, ...(days && !LAST_CHOICES.some(c => c[0] === days) ? [[days, `${days} days`]] : [])].sort((a, b) => a[0] - b[0])
+    .map(([d, l]) => h("option", { value: String(d), text: l, selected: d === days })));
+
+/* ---------- which regulars need an answer ---------- */
+function checkRows() {
+  const g = { ask: [], now: [], soon: [], fine: [], listed: [] }, now = Date.now();
+  activeRegs().forEach(([key]) => {
+    const st = regState(key);
+    if (regListed(key)) g.listed.push(st);
+    else if (st.stock == null) g.ask.push(st);
+    else if (regRuns(st)) g.now.push(st);
+    else if (st.due <= now + 7 * DAY && now - Math.max(st.last, st.r.kept || 0) > 2 * DAY) g.soon.push(st);
+    else g.fine.push(st);
+  });
+  Object.values(g).forEach(a => a.sort((x, y) => x.due - y.due || x.r.n.localeCompare(y.r.n)));
+  return g;
+}
+// Things bought again and again that aren't regulars yet.
+function newRegulars() {
+  if (!S.usual) return [];
+  return [...S.usual.values()].filter(u => (u.ds || []).length >= 3 && Date.now() - u.t < 90 * DAY && !regFor(u.n, u.i, true)).sort((a, b) => b.ds.length - a.ds.length).slice(0, 4);
+}
+const checkedAt = () => +(lsGet("weekCheck:" + S.hid) || 0);
+function regBar() {
+  const n = activeRegs().length, bar = (icon, title, text, fn) => h("button", { class: "needbar usualbar", type: "button", onclick: fn },
+    h("span", { class: "nb-dot", text: icon }), h("div", {}, h("b", { text: title }), h("div", { text })), h("span", { class: "chev", text: "›" }));
+  if (!n) {
+    if (!S.ready.inv || !S.ready.pantry || +(lsGet("regLater") || 0) > Date.now()) return null;
+    if ((S.pantry || []).length + (S.usual ? S.usual.size : 0) + (S.inventory || []).length < 3) return null;
+    return bar("🧺", "Never run out of the regulars", "Pick what you always keep at home. Breezy tells you when it's low.", pickRegulars);
+  }
+  const g = checkRows(), low = [...g.now, ...g.ask];
+  if (low.length) {
+    const names = low.slice(0, 3).map(x => x.r.n).join(", ") + (low.length > 3 ? ` +${low.length - 3}` : "");
+    return bar("🧺", g.now.length ? `Weekly check: ${g.now.length} probably low` : `Weekly check: ${g.ask.length} to answer`, names, weeklyCheck);
+  }
+  if (Date.now() - checkedAt() > 7 * DAY) return bar("🧺", "Time for your weekly check", "See what won't last until next week, then add what's missing.", weeklyCheck);
+  return null;
+}
+const regLinks = () => activeRegs().length ? h("div", { class: "links" },
+  h("button", { class: "link", type: "button", text: "🏁 Just ran out", onclick: ranOut }),
+  h("button", { class: "link", type: "button", text: "🧺 Weekly check", onclick: weeklyCheck })) : null;
+
+/* ---------- 🧺 the weekly check ---------- */
+let WK = null;   // answers so far, kept if the sheet is closed by accident
+function weeklyCheck() {
+  if (!activeRegs().length) return pickRegulars();
+  if (!WK || WK.hid !== S.hid || Date.now() - WK.at > 12 * 3600e3) WK = { hid: S.hid, at: Date.now(), ans: new Map(), extras: [] };
+  const s = openSheet("🧺 Weekly check");
+  let openFine = false;
+  const draw = () => {
+    if (s.closed) return;
+    const typing = document.activeElement && document.activeElement.id === "wkAdd" ? document.activeElement.value : null;
+    s.body.textContent = "";
+    const g = checkRows(), need = [...WK.ans].filter(([k, v]) => v === "need" && S.regs.has(k)), have = [...WK.ans].filter(([k, v]) => v === "have" && S.regs.has(k));
+    const total = need.length + WK.extras.length, set = (k, v) => { WK.ans.get(k) === v ? WK.ans.delete(k) : WK.ans.set(k, v); draw(); };
+    const row = (st, quiet) => { const a = WK.ans.get(st.key); return h("div", { class: "wkrow" + (a ? " is-" + a : "") },
+      h("button", { class: "wkname", type: "button", "aria-label": `${st.r.n}: change how long it lasts`, onclick: () => editRegular(st.key) },
+        h("b", { text: st.r.n }), h("span", { class: "lmeta", text: [leftText(st), st.last ? `last bought ${ago(st.last)}` : ""].filter(Boolean).join(" · ") })),
+      h("div", { class: "wkans", role: "group", "aria-label": st.r.n },
+        h("button", { type: "button", class: "wkb wkn" + (a === "need" ? " on" : ""), "aria-pressed": String(a === "need"), text: "Need it", onclick: () => set(st.key, "need") }),
+        quiet ? null : h("button", { type: "button", class: "wkb wkh" + (a === "have" ? " on" : ""), "aria-pressed": String(a === "have"), text: "Still have it", onclick: () => set(st.key, "have") }))); };
+    const group = (title, rows, all) => rows.length ? h("section", { class: "wkgroup" }, h("div", { class: "ghead" }, h("h2", { text: title }),
+      all && rows.length > 2 ? h("button", { class: "link", type: "button", text: `Need all ${rows.length}`, onclick: () => { rows.forEach(r => WK.ans.set(r.key, "need")); draw(); } }) : null),
+      h("div", { class: "gcard wkcard" }, rows.map(r => row(r)))) : null;
+    const inp = h("input", { id: "wkAdd", maxlength: "120", list: "invNames", placeholder: "＋ Anything else?", enterkeyhint: "done", "aria-label": "Add something else" });
+    const add = () => { const n = clip(inp.value, 120); if (!n) return; inp.value = "";
+      const k = regFor(n);
+      if (k) WK.ans.set(k, "need"); else if (!WK.extras.some(x => norm(x.n) === norm(n))) WK.extras.push({ n, keep: false });
+      draw(); const i = document.getElementById("wkAdd"); if (i) i.focus(); };
+    inp.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+    const fresh = newRegulars(), meals = mealsToConfirm();
+    put(s.body,
+      h("p", { class: "msg", text: g.now.length || g.soon.length || g.ask.length ? "Tap what you need. What you still have teaches Breezy how long it really lasts." : "Nothing looks low right now. Add anything you're missing." }),
+      meals.length ? h("section", { class: "wkgroup" }, h("div", { class: "ghead" }, h("h2", { text: "Did you make these?" })), h("div", { class: "gcard wkcard" }, meals.map(m => h("div", { class: "wkrow" },
+        h("div", { class: "wkname" }, h("b", { text: m.name }), h("span", { class: "lmeta", text: `Planned for ${shortDate(m.ev.date)}` })),
+        h("div", { class: "wkans" }, h("button", { type: "button", class: "wkb wkn", text: "Yes", onclick: () => usedInMeal(m.r, m.ev) }), h("button", { type: "button", class: "wkb wkh", text: "No", onclick: () => { mealDone(m.ev); draw(); } })))))) : null,
+      group("Probably low or out", g.now, true),
+      group("Won't last until next week", g.soon, true),
+      group("Do you have these at home?", g.ask),
+      g.listed.length ? h("p", { class: "lmeta", style: "margin:12px 2px 0", text: `✓ Already on ${listName()}: ${g.listed.map(x => x.r.n).join(", ")}` }) : null,
+      h("div", { class: "cookin", style: "margin-top:14px" }, inp, h("button", { class: "btn primary", type: "button", text: "Add", onclick: add })),
+      WK.extras.length ? h("div", { class: "gcard wkcard" }, WK.extras.map((x, i) => h("div", { class: "wkrow is-need" },
+        h("div", { class: "wkname" }, h("b", { text: x.n }), h("label", { class: "wkkeep" }, h("input", { type: "checkbox", checked: x.keep, onchange: e => { x.keep = e.target.checked; } }), "Make it a regular")),
+        h("button", { class: "x", type: "button", "aria-label": "Remove " + x.n, text: "✕", onclick: () => { WK.extras.splice(i, 1); draw(); } })))) : null,
+      fresh.length ? h("section", { class: "wkgroup" }, h("div", { class: "ghead" }, h("h2", { text: "You keep buying these" })), h("div", { class: "gcard wkcard" }, fresh.map(u => h("div", { class: "wkrow" },
+        h("div", { class: "wkname" }, h("b", { text: u.n }), h("span", { class: "lmeta", text: `Bought ${u.ds.length} times` })),
+        h("div", { class: "wkans" }, h("button", { type: "button", class: "wkb wkn", text: "Make it a regular", onclick: () => { addRegular(u.n, { s: u.s, i: u.i }); draw(); } }),
+          h("button", { type: "button", class: "wkb wkh", text: "No", onclick: () => { saveReg(usualKey(u.n), { n: u.n, s: u.s, i: u.i, on: false }); draw(); } })))))) : null,
+      g.fine.length ? h("details", { class: "wkfine", open: openFine, ontoggle: e => { openFine = e.target.open; } }, h("summary", { class: "lmeta", text: `Should be fine (${g.fine.length})` }),
+        h("div", { class: "gcard wkcard" }, g.fine.map(r => row(r, true)))) : null,
+      h("div", { class: "links", style: "margin-top:12px" }, h("button", { class: "link", type: "button", text: "✏️ My regulars", onclick: myRegulars }), h("button", { class: "link", type: "button", text: "🏠 Count what's at home", onclick: () => { s.close(); countHome(); } })),
+      regNote(),
+      h("div", { class: "stickybar wkstick" }, h("button", { class: "btn green block", type: "button", disabled: !total && !have.length,
+        text: total ? `Put ${total} on ${listName()}` : have.length ? `Save ${have.length} answer${have.length === 1 ? "" : "s"}` : "Tap what you need", onclick: save })));
+    if (typing != null) { const i = document.getElementById("wkAdd"); if (i) { i.value = typing; i.focus(); } }
+  };
+  async function save() {
+    const need = [...WK.ans].filter(([k, v]) => v === "need" && S.regs.has(k)).map(x => x[0]), have = [...WK.ans].filter(([k, v]) => v === "have" && S.regs.has(k)).map(x => x[0]), extras = WK.extras.slice();
+    WK = null; s.close();
+    try { await addManyToList([...need.map(k => regItem(S.regs.get(k))), ...extras.map(x => itemNamed(x.n))]); } catch (e) { return fail(e); }
+    need.forEach(k => regOut(S.regs.get(k).n, S.regs.get(k).i));
+    have.forEach(regKept);
+    extras.forEach(x => { if (x.keep) { const k = addRegular(x.n); if (k) regOut(S.regs.get(k).n); } });
+    lsSet("weekCheck:" + S.hid, String(Date.now()));
+    const n = need.length + extras.length;
+    toast(n ? `${n} item${n === 1 ? "" : "s"} on ${listName()} 🧺` : "Saved. I'll ask again when they should be low");
+    setTab("list"); renderList();
+  }
+  regSheet = draw;
+  s.onclose = () => { if (regSheet === draw) regSheet = null; };
+  draw();
+}
+
+/* ---------- the starter list ---------- */
+function pickRegulars() {
+  const s = openSheet("🧺 Pick your regulars"), rows = new Map();
+  const put1 = (name, x) => { const k = ingKey(name); if (!k || regFor(name, null)) return null;
+    if (!rows.has(k)) rows.set(k, { n: foodName(name) || name, on: false, times: 0, score: 0, days: 0, i: "", s: "", why: "" });
+    const r = rows.get(k); Object.assign(r, x(r)); return r; };
+  const plain = (S.usual ? [...S.usual.values()] : []);
+  plain.forEach(u => { const b = burnRate(u); if (b) put1(u.n, r => ({ i: r.i || u.i, s: r.s || u.s, times: Math.max(r.times, b.times), every: b.every, score: r.score + b.times * 3 })); });
+  if (S.prices) S.prices.forEach(pd => { const n = pastBuys(pd.name).length; if (n) put1(pd.name, r => ({ times: Math.max(r.times, n), score: Math.max(r.score, n * 3) })); });
+  Object.values(boughtMap()).forEach(b => put1(b.n, r => ({ times: Math.max(1, r.times), score: r.score + 2 })));
+  (S.pantry || []).forEach(p => put1(p.name, r => ({ home: true, score: r.score + 2 })));
+  (S.listItems || []).forEach(i => put1(i.name, r => ({ i: r.i || i.inventoryId || "", s: r.s || i.store || "", score: r.score + 1 })));
+  rows.forEach(r => { r.on = r.times >= 2; r.days = r.every ? 0 : guessLasts(r.n); r.why = r.times > 1 ? `bought ${r.times} times` : r.times ? "bought lately" : r.home ? "in your pantry" : "on your list"; });
+  let showAll = false;
+  const draw = () => {
+    if (s.closed) return;
+    s.body.textContent = "";
+    const all = [...rows.values()].sort((a, b) => b.score - a.score || a.n.localeCompare(b.n)), list = showAll ? all : all.filter((r, i) => i < 25 || r.on), n = all.filter(r => r.on).length;
+    const inp = h("input", { maxlength: "120", list: "invNames", placeholder: "＋ Something you always buy", enterkeyhint: "done", "aria-label": "Add a regular" });
+    const addName = name => { const r = put1(name, () => ({ on: true })); if (r && !r.why) { r.why = "added by you"; r.days = guessLasts(name); r.score = 1000 + rows.size; } draw(); };
+    inp.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); const v = clip(inp.value, 120); if (v) addName(v); } });
+    const more = STARTER_ITEMS.filter(x => !rows.has(ingKey(x)) && !regFor(x));
+    put(s.body,
+      h("p", { class: "msg", text: "Tick what you always want at home. The time is how long one usually lasts. A rough guess is fine, it corrects itself as you go." }),
+      h("div", { class: "cookin" }, inp, h("button", { class: "btn primary", type: "button", text: "Add", onclick: () => { const v = clip(inp.value, 120); if (v) addName(v); } })),
+      list.length ? h("div", { class: "gcard wkcard" }, list.map(r => h("label", { class: "wkrow pick" + (r.on ? " is-need" : "") },
+        h("input", { type: "checkbox", class: "sr-on", checked: r.on, "aria-label": r.n, onchange: e => { r.on = e.target.checked; draw(); } }),
+        h("div", { class: "wkname" }, h("b", { text: r.n }), h("span", { class: "lmeta", text: r.why })),
+        r.on ? lastsSelect(r.days, r.every ? `${spanText(r.every)} so far` : "Work it out", v => { r.days = v; }, `How long one ${r.n} lasts`) : null))) : null,
+      !showAll && all.length > list.length ? h("button", { class: "link", type: "button", text: `Show ${all.length - list.length} more`, onclick: () => { showAll = true; draw(); } }) : null,
+      more.length ? [h("h3", { class: "rh", text: "Often forgotten" }), h("div", { class: "chips-wrap" }, more.map(x => h("button", { class: "chip", type: "button", text: "＋ " + x, onclick: () => addName(x) })))] : null,
+      regNote(),
+      h("div", { class: "stickybar wkstick" }, h("button", { class: "btn green block", type: "button", disabled: !n, text: n ? `Save ${n} regular${n === 1 ? "" : "s"}` : "Tick at least one", onclick: () => {
+        all.filter(r => r.on).forEach(r => addRegular(r.n, { days: r.days, i: r.i, s: r.s }));
+        s.close(); regsChanged(); weeklyCheck();
+      } }), activeRegs().length ? null : h("button", { class: "link", type: "button", style: "display:block;margin:8px auto 0", text: "Not now", onclick: () => { lsSet("regLater", String(Date.now() + 14 * DAY)); s.close(); renderList(); } })));
+  };
+  draw();
+}
+
+/* ---------- my regulars, and one of them ---------- */
+function myRegulars() {
+  const s = openSheet("🧺 My regulars"), prev = regSheet;
+  const draw = () => {
+    if (s.closed) return;
+    s.body.textContent = "";
+    const list = activeRegs().map(([k]) => regState(k)).sort((a, b) => (a.stock == null) - (b.stock == null) || a.due - b.due);
+    put(s.body, h("p", { class: "lmeta", text: "Soonest to run out first. Tap one to change it." }),
+      h("div", { class: "gcard wkcard" }, list.map(st => h("button", { class: "wkrow wkbtn", type: "button", onclick: () => editRegular(st.key) },
+        h("div", { class: "wkname" }, h("b", { text: st.r.n }), h("span", { class: "lmeta", text: `${lastsText(st)}${st.r.s ? " · " + st.r.s : ""}` })), h("span", { class: "wkleft" + (regRuns(st) ? " low" : ""), text: leftText(st) })))),
+      h("button", { class: "btn block", type: "button", style: "margin-top:12px", text: "＋ Add regulars", onclick: () => { s.close(); pickRegulars(); } }), regNote());
+  };
+  regSheet = () => { draw(); if (prev) prev(); };
+  s.onclose = () => { regSheet = prev; if (prev) prev(); };
+  draw();
+}
+function editRegular(key) {
+  const s = openSheet(S.regs.get(key).n);
+  const again = () => { regsChanged(); draw(); };
+  const draw = () => {
+    if (s.closed) return;
+    s.body.textContent = "";
+    const st = regState(key), r = st.r;
+    put(s.body,
+      h("p", { class: "msg", text: `${leftText(st).replace(/^./, c => c.toUpperCase())}.${st.last ? ` Last bought ${ago(st.last)}${st.typical > 1.4 && !(r.got || []).some(b => b.w) ? `, usually ${Math.round(st.typical)} at a time` : ""}.` : ""}` }),
+      h("label", { class: "fl" }, h("span", { text: "One lasts about" }), lastsSelect(r.days, st.learned && !r.days ? `${spanText(st.unit)} (worked out)` : "Work it out for me", v => { saveReg(key, { days: v, st: v ? Date.now() : 0 }); again(); }, "How long one lasts")),
+      h("p", { class: "lmeta", text: st.learned ? `Based on ${st.learned} time${st.learned === 1 ? "" : "s"} it was used up${r.days ? " and the time you picked" : ""}.` : r.days ? "Your guess for now. It adjusts after you've bought it a couple of times." : "Still learning. It gets closer each time you buy it or say it ran out." }),
+      h("div", { class: "menu", style: "margin-top:12px" },
+        h("button", { class: "btn green", type: "button", text: "🏁 Just ran out", onclick: () => { s.close(); markOut(key); } }),
+        h("button", { class: "btn", type: "button", text: "👍 Still have it", onclick: () => { regKept(key); s.close(); regsChanged(); toast(`${r.n}: ${leftText(regState(key))}`); } }),
+        h("button", { class: "btn danger", type: "button", text: "Not a regular any more", onclick: () => { saveReg(key, { on: false }); s.close(); regsChanged(); toast(`${r.n} isn't tracked now`, { label: "Undo", fn: () => { saveReg(key, { on: true }); regsChanged(); } }); } })), regNote());
+  };
+  draw();
+}
+
+/* ---------- 🏁 just ran out: one tap puts it on the list and teaches the timing ---------- */
+function markOut(key, quiet) {
+  const r = S.regs.get(key), item = regItem(r), onList = regListed(key), o = regOut(r.n, r.i, "out");
+  if (!onList) addManyToList([item]).catch(fail);
+  regsChanged();
+  if (!quiet) toast(`${r.n}: ${onList ? "already" : "now"} on ${listName()}${o && o.text ? ` · ${o.text}` : ""}`);
+}
+// Anything, regular or not: "we're out of X".
+function outByName(name) {
+  const key = regFor(name);
+  if (key) return markOut(key);
+  const p = pantryFor(name);
+  if (p) updateDoc(pantryDoc(p.id), { level: "out", updatedAt: Date.now() }).catch(fail);
+  const item = itemNamed(p ? p.name : name), on = findOnList(item);
+  if (!on || on.inCart) addManyToList([item]).catch(fail);
+  toast(`${item.name}: ${on && !on.inCart ? "already" : "now"} on ${listName()}`, { label: "Make it a regular", fn: () => { const k = addRegular(item.name, { i: item.id || "", s: item.store }); if (k) { saveReg(k, { outs: [Date.now()] }); regsChanged(); } } });
+}
+function ranOut() {
+  const s = openSheet("🏁 Just ran out");
+  const draw = () => {
+    if (s.closed) return;
+    s.body.textContent = "";
+    const inp = h("input", { maxlength: "120", list: "invNames", placeholder: "What's finished?", enterkeyhint: "done", "aria-label": "What ran out" });
+    const go = () => { const v = clip(inp.value, 120); if (!v) return; outByName(v); inp.value = ""; };
+    inp.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); go(); } });
+    const list = activeRegs().map(([k]) => regState(k)).sort((a, b) => (a.stock == null) - (b.stock == null) || a.due - b.due);
+    put(s.body, h("p", { class: "msg", text: "Tap it when it's finished. It goes on your list, and Breezy learns how long it lasted." }),
+      h("div", { class: "cookin" }, inp, h("button", { class: "btn primary", type: "button", text: "Add", onclick: go })),
+      h("div", { class: "actions", style: "margin:8px 0 4px" },
+        h("button", { class: "btn", type: "button", text: "🏷️ Scan the empty", onclick: () => { s.close(); scanEmpty(); } }),
+        h("button", { class: "btn", type: "button", text: "🎤 Say it", onclick: () => { s.close(); voiceAdd(); } })),
+      list.length ? h("div", { class: "chips-wrap" }, list.map(st => { const on = !!regListed(st.key); return h("button", { class: "chip" + (on ? " on" : ""), type: "button", disabled: on, text: (on ? "✓ " : "") + st.r.n, onclick: () => markOut(st.key) }); }))
+        : h("button", { class: "btn block", type: "button", text: "🧺 Pick your regulars for one-tap buttons", onclick: () => { s.close(); pickRegulars(); } }), regNote());
+  };
+  regSheet = draw; s.onclose = () => { if (regSheet === draw) regSheet = null; };
+  draw();
+}
+
+/* ---------- 🏷️ scan the empty package ---------- */
+function emptyNames() { try { return JSON.parse(lsGet("emptyUpc") || "{}") || {}; } catch (e) { return {}; } }
+async function scanEmpty() {
+  const code = await scanBarcode();
+  if (!code) return;
+  const u = normUpc(code), p = (S.pantry || []).find(x => x.upc && normUpc(x.upc) === u), item = S.inventory.find(i => i.upc && normUpc(i.upc) === u);
+  let name = emptyNames()[u] || (item ? item.name : p ? p.name : ""), known = !!name;
+  if (!name) {
+    const pr = progressSheet("Looking it up"); pr.set("Checking the free product database…");
+    const info = await lookupBarcode(code);
+    pr.close();
+    // "Hood Whole Milk (1 gal)" is probably your "Whole milk": use your name for it when only one regular fits.
+    const guess = info ? activeRegs().filter(([, r]) => sameFood(r.n, foodName(info.name))) : [];
+    name = await promptSheet("What was it?", "Name", guess.length === 1 ? guess[0][1].n : info ? foodName(info.name) || info.name : "", "That's it", { max: 120, msg: info ? `The barcode says “${info.name}”. Change it to what you call it, and Breezy remembers for next time.` : "That barcode isn't in the free product database. Type the name once and Breezy remembers it." });
+    if (!name) return;
+    const m = emptyNames(); m[u] = clip(name, 120); lsSet("emptyUpc", JSON.stringify(m));
+  }
+  const key = regFor(name, item && item.id), st = key ? regState(key) : null, home = p || (st ? st.p : pantryFor(name));
+  const guess = Math.max(home && home.level !== "out" ? (home.qty || 1) - 1 : 0, st && st.stock > 1.2 ? Math.floor(st.stock) : 0);
+  const pick = await choose(st ? st.r.n : name, guess ? `Was that the last one? Breezy thinks there ${guess === 1 ? "is 1 more" : `are ${guess} more`}.` : "Was that the last one?",
+    [{ label: "Yes, add it to the list", value: "out", cls: "green" }, { label: "No, there's more", value: "more" }, { label: "Cancel", value: null }]);
+  if (pick === "out") return key ? markOut(key) : outByName(name);
+  if (pick !== "more") return;
+  const v = await promptSheet(st ? st.r.n : name, "How many are left?", String(guess || 1), "Save", { type: "number", max: 3 }), n = Math.max(1, Math.min(99, Math.round(+v || 0)));
+  if (!v) return;
+  const now = Date.now();
+  if (key) saveReg(key, { left: { d: now, q: n } });
+  if (home) updateDoc(pantryDoc(home.id), { qty: n, level: "plenty", updatedAt: now }).catch(fail);
+  regsChanged();
+  toast(key ? `${st.r.n}: ${leftText(regState(key))}` : `${name}: ${n} left`);
+}
+
+/* ---------- 🏠 count what's at home, one place at a time ---------- */
+function countHome() {
+  const s = openSheet("🏠 Count what's at home"), seen = new Set(), rows = [];
+  (S.pantry || []).forEach(p => { rows.push({ p, n: p.name, where: PLACES.some(x => x[0] === p.where) ? p.where : "pantry", q: p.qty || 1, v: "" }); seen.add(ingKey(p.name)); });
+  activeRegs().forEach(([k, r]) => { if (!seen.has(ingKey(r.n))) rows.push({ n: r.n, where: guessPlace(r.n), q: 1, v: "" }); });
+  rows.sort((a, b) => a.n.localeCompare(b.n));
+  let at = 0, done = 0;
+  const short = [];
+  const savePlace = async () => {
+    const ops = [], now = Date.now(), hit = rows.filter(r => r.where === PLACES[at][0] && r.v && !r.saved);
+    hit.forEach(r => {
+      if (r.p) ops.push(b => b.update(pantryDoc(r.p.id), { level: r.v, qty: r.q, updatedAt: now }));
+      else ops.push(b => b.set(doc(pantryCol()), { ...pantryData({ name: r.n, where: r.where, level: r.v, qty: r.q }), addedAt: now, addedBy: uid() }));
+    });
+    if (ops.length) await commitOps(ops);
+    hit.forEach(r => {
+      r.saved = true; done++;
+      const key = regFor(r.n);
+      if (key && r.v === "plenty") saveReg(key, { left: { d: now + 1, q: Math.max(0.75, r.q - 0.25) } });   // the open one is partly used
+      if (r.v !== "plenty") short.push(r);
+    });
+  };
+  const draw = () => {
+    if (s.closed) return;
+    s.body.textContent = "";
+    if (at >= PLACES.length) return finish();
+    const [k, e, label] = PLACES[at], here = rows.filter(r => r.where === k), open = here.filter(r => !r.v);
+    const inp = h("input", { maxlength: "120", list: "invNames", placeholder: `＋ Something else in the ${label.toLowerCase()}`.replace("the other", "another spot"), enterkeyhint: "done", "aria-label": "Add something you have" });
+    const add = () => { const n = clip(inp.value, 120); if (!n) return; const was = rows.find(r => ingKey(r.n) === ingKey(n)); if (was) { was.where = k; was.v = was.v || "plenty"; was.saved = false; } else rows.push({ n: n.charAt(0).toUpperCase() + n.slice(1), where: k, q: 1, v: "plenty" }); draw(); };
+    inp.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); add(); } });
+    put(s.body,
+      h("div", { class: "seg", role: "group", "aria-label": "Place" }, PLACES.map((x, i) => h("button", { type: "button", class: "segb" + (i === at ? " on" : ""), "aria-pressed": String(i === at), text: `${x[1]} ${x[2]}`, onclick: () => step(i) }))),
+      h("p", { class: "msg", text: here.length ? "Tap how much is left. Skip anything you're not sure about." : `Nothing saved in this spot yet. Add what you see.` }),
+      here.length ? h("div", { class: "gcard wkcard" }, here.map(r => h("div", { class: "wkrow count" },
+        h("div", { class: "wkname" }, h("b", { text: r.n }), r.v === "plenty" ? h("div", { class: "qty" },
+          h("button", { type: "button", "aria-label": "Fewer " + r.n, text: "−", onclick: () => { r.q = Math.max(1, r.q - 1); r.saved = false; draw(); } }), h("b", { text: String(r.q) }),
+          h("button", { type: "button", "aria-label": "More " + r.n, text: "+", onclick: () => { r.q = Math.min(999, r.q + 1); r.saved = false; draw(); } })) : null),
+        h("div", { class: "wkans", role: "group", "aria-label": r.n }, [["plenty", "Plenty"], ["low", "Low"], ["out", "Out"]].map(([v, l]) =>
+          h("button", { type: "button", class: `wkb lv-${v}` + (r.v === v ? " on" : ""), "aria-pressed": String(r.v === v), text: l, onclick: () => { r.v = r.v === v ? "" : v; r.saved = false; draw(); } })))))) : null,
+      open.length > 1 && open.length < here.length ? h("button", { class: "link", type: "button", text: `The other ${open.length} are all plenty`, onclick: () => { open.forEach(r => { r.v = "plenty"; }); draw(); } }) : null,
+      h("div", { class: "cookin", style: "margin-top:12px" }, inp, h("button", { class: "btn primary", type: "button", text: "Add", onclick: add })),
+      h("div", { class: "stickybar wkstick" }, h("button", { class: "btn green block", type: "button", text: at < PLACES.length - 1 ? `Save, next: ${PLACES[at + 1][2]} ›` : "Save and finish", onclick: () => step(at + 1) })));
+  };
+  const step = async to => { try { await savePlace(); } catch (e) { return fail(e); } at = to; draw(); s.body.scrollTop = 0; };
+  const finish = () => {
+    s.setTitle("🏠 All counted");
+    const latest = new Map(); short.forEach(r => latest.set(ingKey(r.n), r));   // changed your mind along the way? The last answer counts.
+    const list = [...latest.values()].filter(r => r.v && r.v !== "plenty"), todo = list.filter(r => !(S.listItems || []).some(i => !i.inCart && ingKey(i.name) === ingKey(r.n)));
+    todo.forEach(r => { if (r.on === undefined) r.on = true; });
+    const n = todo.filter(r => r.on).length;
+    s.body.textContent = "";
+    put(s.body, h("p", { class: "msg", text: `${done} thing${done === 1 ? "" : "s"} counted${list.length ? `, ${list.length} low or out.` : ". Nothing's low."}` }),
+      todo.length ? h("div", { class: "gcard wkcard" }, todo.map(r => h("label", { class: "wkrow pick" + (r.on ? " is-need" : "") },
+        h("input", { type: "checkbox", class: "sr-on", checked: r.on, "aria-label": "Add " + r.n, onchange: ev => { r.on = ev.target.checked; finish(); } }), h("div", { class: "wkname" }, h("b", { text: r.n }), h("span", { class: "lmeta", text: levelName(r.v) }))))) : null,
+      h("div", { class: "stickybar wkstick" }, h("button", { class: "btn green block", type: "button", text: n ? `Put ${n} on ${listName()}` : "Done", onclick: async () => {
+        const pick = todo.filter(r => r.on);
+        s.close();
+        if (!pick.length) return setTab("pantry");
+        try { await addManyToList(pick.map(r => { const k = regFor(r.n); return k ? regItem(S.regs.get(k)) : itemNamed(r.n); })); } catch (e) { return fail(e); }
+        toast(`${pick.length} item${pick.length === 1 ? "" : "s"} on ${listName()}`); setTab("list");
+      } })));
+  };
+  draw();
+}
+
+/* ---------- 🍳 cooked a meal: take what it used off what's at home ---------- */
+const cookedHere = () => { try { return JSON.parse(lsGet("cooked:" + S.hid) || "{}") || {}; } catch (e) { return {}; } };
+const mealAsked = ev => ev.done > 0 || !!cookedHere()[ev.id];
+function mealDone(ev) {
+  if (!ev) return;
+  const m = cookedHere(), now = Date.now();
+  m[ev.id] = now; Object.keys(m).forEach(k => { if (now - m[k] > 30 * DAY) delete m[k]; });
+  lsSet("cooked:" + S.hid, JSON.stringify(m));
+  if (S.rulesOk) updateDoc(hdoc("events", ev.id), { done: now }).catch(e => console.warn("meal", e));   // so nobody else is asked (rules v19)
+}
+const tonightsEvent = r => (S.events || []).find(ev => isMealEvent(ev) && ev.date === dateKey(new Date()) && norm(ev.title.slice(MEAL_MARK.length)) === norm(r.name) && !mealAsked(ev)) || null;
+const mealRecipe = name => { const m = mealByName(name); return m ? (m.quick ? quickRecipe(m) : cleanIdea(m)) : null; };
+// Meals planned in the last week that nobody has answered for yet.
+function mealsToConfirm() {
+  const from = addDays(-7), today = dateKey(new Date());
+  return (S.events || []).filter(ev => isMealEvent(ev) && ev.date >= from && ev.date < today && !mealAsked(ev)).map(ev => { const name = ev.title.slice(MEAL_MARK.length); return { ev, name, r: mealRecipe(name) }; })
+    .filter(m => m.r && mealUses(m.r).length).sort((a, b) => a.ev.date.localeCompare(b.ev.date)).slice(0, 5);
+}
+// Which of your regulars and pantry items a recipe uses, with a rough guess at how much of a pack.
+function mealUses(r) {
+  const out = new Map();
+  (r.ingredients || []).forEach(i => {
+    const key = regFor(i.item), p = pantryFor(i.item) || (key ? null : pantryMatch(i.item)), name = key ? S.regs.get(key).n : p && p.level !== "out" ? p.name : "";
+    if (!name || (!key && STAPLES.has(norm(i.item)))) return;
+    const k = key || "p:" + p.id, use = packUse(key ? regItem(S.regs.get(key)).name : itemNamed(p.name).name, parseAmount(i.amount)), was = out.get(k);
+    if (was) { was.use = was.use == null ? use : was.use + (use || 0); was.amount += " + " + (i.amount || ""); } else out.set(k, { key, p, name, amount: i.amount || "", use });
+  });
+  return [...out.values()];
+}
+const USED = [[0, "None"], [0.1, "A little"], [0.25, "A quarter"], [0.5, "Half"], [0.75, "Most of it"], [1, "One whole pack"], [2, "2 packs"], [3, "3 packs"]];
+function usedInMeal(r, ev) {
+  const rows = mealUses(r).map(u => ({ ...u, take: u.use == null ? 0.1 : USED.reduce((a, b) => Math.abs(b[0] - u.use) < Math.abs(a - u.use) ? b[0] : a, 0.1), last: false }));
+  if (!rows.length) { mealDone(ev); toast("Nothing you track was in that one"); return; }
+  const s = openSheet(`🍳 ${r.name}`);
+  const draw = () => {
+    s.body.textContent = "";
+    put(s.body, h("p", { class: "msg", text: "About how much did it use? These are rough guesses from the recipe, so fix any that look off." }),
+      h("div", { class: "gcard wkcard" }, rows.map(x => h("div", { class: "wkrow" },
+        h("div", { class: "wkname" }, h("b", { text: x.name }), x.amount ? h("span", { class: "lmeta", text: `Recipe: ${x.amount}` }) : null),
+        h("select", { class: "daysel", "aria-label": `How much ${x.name} it used`, onchange: e => { x.last = e.target.value === "last"; if (!x.last) x.take = +e.target.value; } },
+          USED.map(([v, l]) => h("option", { value: String(v), text: l, selected: !x.last && v === x.take })), h("option", { value: "last", text: "Used it up", selected: x.last }))))),
+      h("div", { class: "stickybar wkstick" }, h("button", { class: "btn green block", type: "button", text: "Take it off what's at home", onclick: save })));
+  };
+  async function save() {
+    s.close(); mealDone(ev);
+    const now = Date.now(), gone = [];
+    rows.forEach(x => {
+      if (x.last) { gone.push(x); return; }
+      if (!x.take) return;
+      if (x.key) {
+        const st = regState(x.key), left = (st.stock == null ? 1 : st.stock) - x.take;
+        if (left <= 0.05 && st.stock != null) saveReg(x.key, { left: { d: now, q: 0.05 } }); else saveReg(x.key, { left: { d: now, q: Math.max(0.05, left) } });
+      }
+      const p = x.p || (x.key && regState(x.key).p);
+      if (p && p.level !== "out") {
+        const q = p.qty || 1, u = {};
+        if (x.take >= 1 && q > 1) u.qty = Math.max(1, q - Math.floor(x.take));
+        if (!x.key && x.take >= 0.75 && q - Math.floor(x.take) <= 1 && p.level !== "low") u.level = "low";
+        if (Object.keys(u).length) updateDoc(pantryDoc(p.id), { ...u, updatedAt: now - 1 }).catch(e => console.warn("pantry", e));
+      }
+    });
+    gone.forEach(x => { if (x.key) markOut(x.key, true); else if (x.p) { updateDoc(pantryDoc(x.p.id), { level: "out", updatedAt: now }).catch(e => console.warn("pantry", e)); addManyToList([itemNamed(x.p.name)]).catch(fail); } });
+    regsChanged(); if (S.tab === "create") renderCook();
+    toast(gone.length ? `Updated. ${gone.map(x => x.name).slice(0, 3).join(", ")} on ${listName()}` : "Updated what's at home");
+  }
+  draw();
+}
 
 /* =====================================================================
    🧾 RECEIPT MATCHES shared with the household (households/{hid}/aliases):
@@ -7925,7 +8559,7 @@ async function exportMyData() {
       account: { uid: uid(), email: S.user.email || "", name: myName(), households: S.userDoc.households || {} },
       yours: { recipes, myItems: myItems.map(({ image, ...x }) => ({ ...x, hasPhoto: !!image })), prices, aisleMaps },
       household: { id: S.hid, name: S.household && S.household.name, members: (S.members || []).map(m => ({ name: m.name, email: m.email, role: m.role })),
-        lists, pantry: await rows(pantryCol()), calendar: await rows(hcol("events")), trips: await rows(tripCol()), usualItems: await rows(hcol("usual")), receiptMatches: await rows(hcol("aliases")) }
+        lists, pantry: await rows(pantryCol()), calendar: await rows(hcol("events")), trips: await rows(tripCol()), usualItems: await rows(hcol("usual")), receiptMatches: await rows(hcol("aliases")), regulars: await rows(hcol("regulars")) }
     };
     saveFile(`my-shopping-data-${dateKey(new Date())}.json`, JSON.stringify(out, (k, v) => k === "image" ? (v ? "(photo)" : "") : v, 1), "application/json");
     toast("Your data is downloaded");

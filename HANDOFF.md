@@ -9,10 +9,16 @@ Read this file first in every new chat. Start one by saying **"continue Pickup B
 - **Rules:** the full rules are in `firestore.rules` (exact copy of what should be live). To change rules: edit `firestore.rules`, bump the `_rules` marker and `RULES_VERSION`, add a line to the security check, write a short `RULES-vN.md`. Brandon copies the whole file into Firebase → Rules, publishes, then runs Family tab → Run security check. Claude never publishes.
 
 ## Current state
-- **App v65** (`APP_VERSION "2026.12.20-65"`). **Rules v18** (`RULES_VERSION "v18"`, see RULES-v18.md). v59 to v65 needed no rules change.
+- **App v66** (`APP_VERSION "2026.12.24-66"`). **Rules v19** (`RULES_VERSION "v19"`, see RULES-v19.md). v59 to v65 needed no rules change.
+- **v66 (Dec 24): regulars and run-out dates.** Timing math is in `runout.js` (no UI; test with `node tools/test-runout.mjs`). Screens and storage are in app.js under "🧺 REGULARS".
+  - Data: `S.regs` = `households/{hid}/regulars/{usualKey}` `{n,s,i,on,days,st,got[{d,q,w}],outs[],left{d,q},kept,t,by}`. Mirrored in localStorage `regulars:<hid>` with the changed keys; if the rules aren't published everything works on that phone and `regsFromCloud` uploads it later. Regulars also read old dates from `usual`.
+  - `runout()` walks through buys, "ran out", "still have it", counts and the Pantry's level to estimate what's left. A number a person picks counts for less with each real purchase.
+  - Screens: `weeklyCheck`, `pickRegulars`, `myRegulars`/`editRegular`, `ranOut`, `scanEmpty`, `countHome`, `usedInMeal`. List tab bar is `regBar` (falls back to `usualBar` when there are no regulars).
+  - Ties: any add to the list except recipe ingredients calls `regOut` ("Not out yet" undoes it), check-offs and receipts call `regBought` with amounts, removing from the list calls `regUnOut`.
+  - Fixes: "plenty" in the Pantry no longer blocks reminders forever; clearing checked items days later no longer counts as a second purchase; deleting a list keeps what was checked off on it.
 - **v65 (Dec 20):** burn rate. 🔁 Usual items sheet now lists "What you buy most" (times bought, how often it runs out, "likely runs out in N days", store) via `burnRate`/`burnText`, and shows 2-buy estimates too. `lookBackUsual` turns receipt points in price history (`src: "receipt"`) into usual dates, once per phone per household (`usualBack:<hid>`) and from a 🔎 Look back button. Clearing checked items also notes them as bought. If the usual listener is denied, `S.usualErr` makes the sheet say the rules need publishing instead of failing silently. Not screen-tested (no browser in the box); logic tested in node.
-- ⏳ **Waiting on Brandon:** publish `firestore.rules` (select-all paste, see RULES-v18.md). Live rules on Oct 20 had the v18 marker but were missing the trips/usual/aliases blocks, so trips, usual items and shared receipt matches won't save until then. Then test v57–v60 on his phone and report anything broken. (v57–v59 passed a Claude smoke test in the harness on Oct 20.)
-- **Next up:** fix whatever Brandon finds testing. Then pick from the ideas below.
+- ⏳ **Waiting on Brandon:** publish `firestore.rules` (select-all paste, see RULES-v19.md, which includes v18). Live rules on Oct 20 had the v18 marker but were missing the trips/usual/aliases blocks, so trips, usual items and shared receipt matches won't save until then. Then test v57–v60 on his phone and report anything broken. (v57–v59 passed a Claude smoke test in the harness on Oct 20.)
+- **Next up:** pick regulars on his phone and do a first weekly check. Fix whatever Brandon finds testing. Then pick from the ideas below.
 - **Ideas Brandon has seen, not built:** monthly budget on Spending (needs a rules change, do after v18 is live), stock-up alerts (better once there's more price history). (No Play Store: Brandon isn't pursuing it, don't suggest it.)
 - **v63 (Dec 15):** deals card keeps two buttons per row (Read a flyer, Plan meals); Open flyers became a text link under them so three buttons don't squeeze on a phone.
 - **v64 (Dec 16):** flyers pull in by themselves. `.github/workflows/pull-deals.yml` runs `tools/pull-deals.mjs` daily at 11:15 UTC (and on demand): Market Basket from its own Weekly Flyer page (Playwright, every department, Load More), other stores (Stop & Shop, Shaw's, Aldi, Price Rite, Walmart, Target, BJ's) from Flipp's unofficial item search for 02720. It writes `deals.json` and commits only when the deals change; a failed source is skipped. The app (`pullAutoDeals`, at most every 3 h when the Meals tab draws) reads raw.githubusercontent.com first (added to CSP connect-src), then same-origin `deals.json`, into localStorage `autoDeals`. `loadDeals()` = your own deals (`loadMyDeals`, key `deals`) + pulled ones (yours win). "Hide <store> this week" lasts until the next pull. Plans use `planDeals()` (food first, cheapest first, a cap per kind, no household or alcohol). Card: Browse deals / Plan dinners, Add a flyer yourself as a link. Flipp is unofficial: fine for a free personal app, ask before relying on it in a paid Play Store app.
@@ -35,6 +41,7 @@ Read this file first in every new chat. Start one by saying **"continue Pickup B
   - Prices: `recordPrices`, `latestByStore` (history plus saved items, last 120 days), `cheaperAt`.
   - Compare and shopping: `listCompare`, `openCompare`, `moveItems`, `openShopMode`.
   - Trips and spending: `loadTrips`, `addTrip`, `listEstimate`, `openSpending`.
+  - Regulars: `regState`, `checkRows`, `regFor` (name → regular), `regOut`, `regBought`, `regKept`, `mealUses`.
   - Usual items: `notePurchases`, `unnotePurchase`, `dueUsual`, `usualBar`, `openUsual`.
   - Receipt matches: `localMatch`, `aliasMap`, `learnAliases`, `pushAliases`, `aliasesFromCloud`.
   - Shop mode and trips: `openShopMode`, `pathGroups`, `openTripDone`, `checkedOff`; shortcuts `runGo`.
@@ -64,7 +71,7 @@ Read this file first in every new chat. Start one by saying **"continue Pickup B
 5. **Every change bumps the version:** `APP_VERSION`, the `?v=N` on every import in app.js, and both `?v=N` in index.html.
 
 ## Testing
-The CDN is blocked in the cloud box. Test with Playwright against an in-memory Firebase stand-in:
+The CDN is blocked in the cloud box, and so is Playwright's own browser download. `npm i playwright-core @sparticuz/chromium` gives a working Chromium. Rules can be tested with `firebase-tools@13` (Java 21) and `@firebase/rules-unit-testing`. Test with Playwright against an in-memory Firebase stand-in:
 - Route `https://www.gstatic.com/firebasejs/**` to small fake `firebase-app/auth/firestore` modules with seeded household data.
 - Serve the repo with `python3 -m http.server`.
 - Screenshot at 412×915 mobile, in light and dark (`color_scheme="dark"`).
